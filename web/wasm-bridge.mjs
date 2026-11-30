@@ -4,13 +4,12 @@
  * Works identically in browsers (GitHub Pages / static hosts) and Node.js 22+
  * with zero bundlers, zero external packages, and zero unsafe Rust exports.
  *
- * `smokeglass.wasm` imports ONLY five WASI stdio/env functions:
- *   - environ_sizes_get
- *   - environ_get
- *   - fd_read
- *   - fd_write
+ * `smokeglass.wasm` uses ONLY minimal non-I/O WASI Preview 1 imports:
+ *   - environ_sizes_get, environ_get
+ *   - fd_read, fd_write (in-memory stdio buffers only)
  *   - proc_exit
- * It has NO filesystem, network, clock, or randomness imports.
+ *   - clock_time_get, sched_yield (emitted by Rust std >= 1.100 on wasm32-wasip1)
+ * It has NO filesystem or network imports.
  */
 
 const textEncoder = new TextEncoder();
@@ -140,6 +139,14 @@ export function runWasmRpcSync(wasmModule, request) {
     },
     proc_exit(code) {
       throw new WasiExit(code);
+    },
+    clock_time_get(_clockId, _precision, outPtr) {
+      const view = new DataView(memory.buffer);
+      view.setBigUint64(outPtr, BigInt(Date.now()) * 1_000_000n, true);
+      return 0;
+    },
+    sched_yield() {
+      return 0;
     },
   };
 
