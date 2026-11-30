@@ -1,4 +1,4 @@
-//! Local PDF text-layer table extractor (`lopdf` — MIT, zero external binaries).
+//! Local PDF text-layer table extractor (`lopdf`, MIT, zero external binaries).
 //!
 //! Reads vector text operators from local PDF pages, reconstructs `(x, y)` spans into rows and
 //! columns, skips repeated headers on multi-page tables, and NEVER reads or emits PDF document

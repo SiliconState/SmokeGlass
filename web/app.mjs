@@ -1,5 +1,5 @@
 /**
- * Smokeglass — "The Airlock Chamber" Zero-Server Browser Workbench (M2, M3, M4).
+ * SmokeGlass: "The Airlock Chamber" Zero-Server Browser Workbench.
  *
  * Spatial architecture:
  *   [Side A: Private Vault (RAM)] | [Frosted Airlock Membrane] | [Side B: Blindfolded View & Offline Bench]
@@ -302,7 +302,7 @@ function buildSqlPromptPayload(question, profileRes) {
     .join("\n");
 
   const systemPrompt = [
-    "You are a blindfolded SQL analytics assistant. You NEVER receive real private rows —",
+    "You are a blindfolded SQL analytics assistant. You NEVER receive real private rows,",
     "only a frosted schema envelope and synthetic placeholder rows.",
     "Write a single read-only SQL SELECT query (using JOIN/WHERE/GROUP BY/ORDER BY/LIMIT)",
     "inside one fenced ```sql ... ``` code block.",
@@ -442,9 +442,9 @@ function inspectCurrentPayload() {
 function renderEmptyState() {
   el["table-list"].innerHTML =
     '<div class="empty-well">Vault empty. Load a local file or run the 2-table demo.</div>';
-  el["vault-preview-meta"].textContent = "—";
+  el["vault-preview-meta"].textContent = "none";
   el["vault-preview-wrap"].innerHTML =
-    '<div class="empty-well">Real rows stay visible only to you here — never across the glass.</div>';
+    '<div class="empty-well">Real rows stay visible only to you here, never across the glass.</div>';
   el["silhouette-canvas"].innerHTML =
     '<div class="empty-well">Load your files on the left to watch real private columns dissolve into frosted silhouettes, coarse bounds, k-anonymous tags, and synthetic placeholders.</div>';
   el["header-warning"].classList.add("hidden");
@@ -452,7 +452,7 @@ function renderEmptyState() {
   el["envelope-preview"].textContent = "Load data to generate the frosted schema envelope.";
   el["outbound-payload"].value = "";
   el["payload-bytes"].textContent = "0 B";
-  el["payload-sha"].textContent = "SHA-256 —";
+  el["payload-sha"].textContent = "SHA-256 none";
   el["airlock-membrane"].className = "membrane membrane-idle";
   el["membrane-label"].textContent = "AIRLOCK STANDBY";
   el["airlock-meter"].className = "verdict-banner verdict-idle";
@@ -526,7 +526,7 @@ function renderVaultTables({ focusSelected = false } = {}) {
 function renderVaultPreview() {
   const tbl = state.parsedTables[state.selectedVaultIndex];
   if (!tbl) {
-    el["vault-preview-meta"].textContent = "—";
+    el["vault-preview-meta"].textContent = "none";
     el["vault-preview-wrap"].innerHTML =
       '<div class="empty-well">Select a file above to inspect raw local rows.</div>';
     return;
@@ -650,7 +650,7 @@ function renderFrostedSilhouette(prof) {
       const synthDetails = document.createElement("details");
       synthDetails.className = "synth-strip";
       const sum = document.createElement("summary");
-      sum.textContent = `Synthetic placeholder rows sent to AI (${tblEnv.synthetic_rows.length} fake rows — 0 real cells)`;
+      sum.textContent = `Synthetic placeholder rows sent to AI (${tblEnv.synthetic_rows.length} fake rows, 0 real cells)`;
       synthDetails.appendChild(sum);
 
       const headers = tblEnv.columns.map((c) => c.name);
@@ -1451,7 +1451,7 @@ function bindEvents() {
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
       const repairPrompt = [
         built.userPrompt,
-        `\nRepair attempt ${nextAttempt} — Previous SQL:\n\`\`\`sql\n${el["sql-editor"].value}\n\`\`\``,
+        `\nRepair attempt ${nextAttempt} (Previous SQL):\n\`\`\`sql\n${el["sql-editor"].value}\n\`\`\``,
         `\nAirlock-scrubbed error:\n\`\`\`\n${state.lastScrubbedError.scrubbed}\n\`\`\``,
         "\nReturn a single fixed read-only SELECT query inside ```sql ... ```.",
       ].join("\n");

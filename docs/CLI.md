@@ -53,10 +53,10 @@ smokeglass profile <FILE> \
   [--strict]
 ```
 
-- `--join <FILE[:TABLE]>` — Attach additional local tables (repeatable). Use `file.xlsx:SheetName` or `db.sqlite:table_name` for multi-table containers.
-- `--rows <N>` — Number of deterministic synthetic placeholder rows per table (default: `3` in `profile`, `5` in `run`).
-- `--k <N>` — Minimum frequency before a categorical label can appear in `allowed_categories` (default: `5`).
-- `--strict` — Lower the Airlock self-check minimum token length from `4` to `3` characters.
+- `--join <FILE[:TABLE]>`: Attach additional local tables (repeatable). Use `file.xlsx:SheetName` or `db.sqlite:table_name` for multi-table containers.
+- `--rows <N>`: Number of deterministic synthetic placeholder rows per table (default: `3` in `profile`, `5` in `run`).
+- `--k <N>`: Minimum frequency before a categorical label can appear in `allowed_categories` (default: `5`).
+- `--strict`: Lower the Airlock self-check minimum token length from `4` to `3` characters.
 
 ### `smokeglass check-egress`
 
@@ -81,16 +81,16 @@ smokeglass run <FILE> --prompt <QUESTION> [OPTIONS]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--join <FILE[:TABLE]>` | — | Secondary table for multi-table offline SQLite joins (repeatable) |
+| `--join <FILE[:TABLE]>` | none | Secondary table for multi-table offline SQLite joins (repeatable) |
 | `--format <FMT>` | inferred | Explicit input format (`csv`, `tsv`, `sqlite`, `xlsx`, `pdf`) |
 | `--table <NAME>` | auto if 1 | SQLite table or Excel sheet name |
 | `--provider <NAME>` | `openai` | Provider wire format: `openai`, `anthropic`, or `gemini` |
 | `--model <MODEL>` | provider default | Model identifier |
 | `--base-url <URL>` | provider default | Custom endpoint URL (e.g., local Ollama/vLLM); also `SMOKEGLASS_LLM_BASE_URL` |
-| `--api-key-env <VAR>` | per provider | Environment variable containing the API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) |
-| `--out-dir <DIR>` | — | Local directory where generated script outputs are exported |
-| `--html-report <PATH>` | — | Render a self-contained offline HTML dashboard from exported CSV output |
-| `--export-spindle <PATH>` | — | Package envelope, script, `egress.ndjson`, HTML report, and outputs into a `.spindle` archive |
+| `--api-key-env <VAR>` | per provider | Environment variable containing the API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`); optional for `http://127.0.0.1` / `localhost` endpoints |
+| `--out-dir <DIR>` | none | Local directory where generated script outputs are exported |
+| `--html-report <PATH>` | none | Render a self-contained offline HTML dashboard from exported CSV output |
+| `--export-spindle <PATH>` | none | Package envelope, script, `egress.ndjson`, HTML report, and outputs into a `.spindle` archive |
 | `--egress-log <PATH>` | `egress.ndjson` | Append-only `smokeglass-egress-log-v1` audit log path |
 | `--rows <N>` | `5` | Synthetic sample rows per table |
 | `--k <N>` | `5` | k-anonymity category threshold (`>= 1`) |

@@ -7,7 +7,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none';"
   />
-  <title>Smokeglass — The Airlock Chamber for Blindfolded Local AI</title>
+  <title>SmokeGlass: The Airlock Chamber for Blindfolded Local AI</title>
   <link
     rel="icon"
     type="image/svg+xml"
@@ -81,10 +81,10 @@
       <section class="vault-preview-block">
         <div class="block-head">
           <span class="block-kicker">RAW EYES-ONLY PEEK</span>
-          <span id="vault-preview-meta" class="mono-dim">—</span>
+          <span id="vault-preview-meta" class="mono-dim">none</span>
         </div>
         <div id="vault-preview-wrap" class="mini-table-wrap">
-          <div class="empty-well">Real rows stay visible only to you here — never across the glass.</div>
+          <div class="empty-well">Real rows stay visible only to you here, never across the glass.</div>
         </div>
       </section>
 
@@ -155,7 +155,7 @@
           </div>
           <div class="verdict-stats">
             <span id="payload-bytes" class="mono-stat">0 B</span>
-            <span id="payload-sha" class="mono-dim">SHA-256 —</span>
+            <span id="payload-sha" class="mono-dim">SHA-256 none</span>
           </div>
         </div>
 
@@ -172,7 +172,7 @@
               <button id="dry-run-log-btn" type="button" class="btn btn-sm" disabled>Dry-Run Log</button>
             </div>
           </div>
-          <textarea id="question-input" rows="2" class="prompt-input" placeholder="Ask a question about your tables — only the frosted schema crosses the glass...">Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.</textarea>
+          <textarea id="question-input" rows="2" class="prompt-input" placeholder="Ask a question about your tables (only the frosted schema crosses the glass)...">Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.</textarea>
         </div>
 
         <!-- Sub-view Switch: Visual Frosted Silhouettes vs Exact Outbound Wire Bytes -->
@@ -236,7 +236,7 @@
               <input id="llm-endpoint" type="url" value="https://api.openai.com/v1/chat/completions" />
             </label>
             <label class="dial dial-wide">
-              <span>API Key (RAM only — never written to storage)</span>
+              <span>API Key (RAM only, never written to storage)</span>
               <input id="llm-apikey" type="password" autocomplete="off" placeholder="sk-..." />
             </label>
           </div>

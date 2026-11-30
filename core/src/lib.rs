@@ -1,4 +1,4 @@
-//! `smokeglass-core` — pure, I/O-free, `wasm32`-compatible local table profiler,
+//! `smokeglass-core`: pure, I/O-free, `wasm32`-compatible local table profiler,
 //! type-system-blindfolded synthetic row generator, multi-table Airlock Egress Gate,
 //! self-contained offline HTML report renderer, and `.spindle` bundle exporter.
 

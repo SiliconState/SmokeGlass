@@ -32,7 +32,7 @@ impl RawTable {
         if raw_headers.is_empty() {
             return Err(ProfileError::EmptyHeaderRow);
         }
-        // Never silently truncate ragged rows wider than the header row — extending with
+        // Never silently truncate ragged rows wider than the header row; extending with
         // placeholder `col_N` headers ensures `AirlockGate` indexes 100% of real private cells.
         let max_row_width = raw_rows.iter().map(Vec::len).max().unwrap_or(0);
         let width = raw_headers.len().max(max_row_width);
@@ -173,7 +173,7 @@ impl TableProfile {
     }
 }
 
-/// Complete `smokeglass-envelope-v1` document (`docs/SPEC.md` §1) — constructed ONLY from a
+/// Complete `smokeglass-envelope-v1` document (`docs/SPEC.md` §1), constructed ONLY from a
 /// frosted `TableProfile` and a `SyntheticTable` (never from `RawTable`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrostedEnvelope {
@@ -630,11 +630,18 @@ fn infer_column_type(
         return ColumnType::Boolean;
     }
     let has_padded_code = non_empty.iter().any(|s| has_leading_zero_code(s));
-    if !has_padded_code && non_empty.iter().all(|s| s.parse::<i64>().is_ok()) {
-        // Long high-uniqueness numeric identifiers (like account numbers) stay redacted.
-        if non_empty.len() >= 5
-            && distinct_ratio_pct >= 90
-            && non_empty.iter().any(|s| s.len() >= 9)
+    if !has_padded_code && non_empty.iter().all(|s| is_pure_integer_digits(s)) {
+        // 16+ digit integers (which cannot fit safely in f64 or i64) and high-uniqueness
+        // 9+ digit numeric identifiers (like account numbers) stay redacted.
+        if non_empty
+            .iter()
+            .any(|s| s.trim_start_matches(['+', '-']).len() >= 16)
+            || (non_empty.len() >= 5
+                && distinct_ratio_pct >= 90
+                && non_empty
+                    .iter()
+                    .any(|s| s.trim_start_matches(['+', '-']).len() >= 9))
+            || non_empty.iter().any(|s| s.parse::<i64>().is_err())
         {
             return ColumnType::IdentifierRedacted;
         }
@@ -665,6 +672,11 @@ fn infer_column_type(
     }
 
     ColumnType::FreeText
+}
+
+fn is_pure_integer_digits(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn has_leading_zero_code(s: &str) -> bool {
@@ -1067,6 +1079,28 @@ id,budget_code
             gate.inspect_outbound("leak SECRET_BUDGET_ALPHA"),
             crate::airlock::EgressVerdict::Block(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn huge_digit_ids_overflowing_i64_are_redacted_never_floats() -> Result<(), String> {
+        let csv = "\
+ref_code,zip_code,amount
+12345678901234567890,02138,10.5
+12345678901234567891,00501,20.5
+12345678901234567892,07030,30.5
+";
+        let raw = parse_csv(csv).map_err(|e| e.to_string())?;
+        let prof = profile_table("bank.csv", &raw, &ProfileConfig::default());
+        assert_eq!(
+            prof.columns[0].inferred_type,
+            ColumnType::IdentifierRedacted
+        );
+        assert!(prof.columns[0].coarse_min.is_none());
+        assert!(prof.columns[0].coarse_max.is_none());
+        assert_ne!(prof.columns[1].inferred_type, ColumnType::Integer);
+        assert_ne!(prof.columns[1].inferred_type, ColumnType::Float);
+        assert_eq!(prof.columns[2].inferred_type, ColumnType::Float);
         Ok(())
     }
 }

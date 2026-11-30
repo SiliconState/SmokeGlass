@@ -1,7 +1,7 @@
 //! Type-system blindfolded synthetic row generator.
 //!
 //! Notice the function signatures: `generate_synthetic_table` and `generate_synthetic_rows`
-//! accept ONLY `&TableProfile` — NEVER `&RawTable`. Raw private rows cannot enter synthetic
+//! accept ONLY `&TableProfile`, NEVER `&RawTable`. Raw private rows cannot enter synthetic
 //! output by construction.
 
 use std::fmt;
@@ -162,7 +162,13 @@ pub fn generate_synthetic_table(
                     let raw_val = lo + span * frac;
                     let rounded = if raw_val.is_finite() {
                         let r = (raw_val * 100.0).round() / 100.0;
-                        if r == 0.0 { 0.0 } else { r }
+                        if !r.is_finite() {
+                            raw_val
+                        } else if r == 0.0 {
+                            0.0
+                        } else {
+                            r
+                        }
                     } else {
                         0.0
                     };

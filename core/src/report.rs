@@ -1,4 +1,4 @@
-//! Interactive self-contained offline HTML chart/dashboard generator (Milestone M3).
+//! Interactive self-contained offline HTML chart/dashboard generator.
 //!
 //! Pure Rust, I/O-free, `wasm32`-compatible, ZERO external CDNs, strict CSP (`default-src 'none'`),
 //! XSS-safe HTML & inline JSON serialization, interactive SVG bar charts, KPI summary cards,
@@ -33,7 +33,7 @@ impl Default for ReportConfig {
     fn default() -> Self {
         Self {
             title: "Smokeglass Offline Report".to_owned(),
-            subtitle: "Generated locally — zero private rows transmitted to cloud APIs".to_owned(),
+            subtitle: "Generated locally (zero private rows transmitted to cloud APIs)".to_owned(),
             privacy_receipt: None,
         }
     }

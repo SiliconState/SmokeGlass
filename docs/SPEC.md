@@ -1,4 +1,4 @@
-# `smokeglass` — Frosted Envelope, Airlock, & Bundle Specification (v1)
+# `smokeglass`: Frosted Envelope, Airlock, & Bundle Specification (v1)
 
 ## 1. Frosted Schema Envelopes
 
@@ -76,7 +76,7 @@ When two or more tables are loaded (via `--join` in the CLI or multi-file drop i
 }
 ```
 
-**Type-system blindfold for joins:** `infer_join_hints(profiles: &[&TableProfile])` takes ONLY frosted `&TableProfile` slices — never `&RawTable`. Join hints are derived strictly from normalized column names and compatible inferred types, never by intersecting real private cell values.
+**Type-system blindfold for joins:** `infer_join_hints(profiles: &[&TableProfile])` takes ONLY frosted `&TableProfile` slices, never `&RawTable`. Join hints are derived strictly from normalized column names and compatible inferred types, never by intersecting real private cell values.
 
 ---
 
@@ -85,7 +85,7 @@ When two or more tables are loaded (via `--join` in the CLI or multi-file drop i
 1. **Metadata-Stripping Local Extractors:**
    - **CSV / TSV:** Pure-Rust RFC 4180 parser; ragged rows wider than the header row extend headers (`col_N`) so zero private cells escape `AirlockGate` indexing.
    - **SQLite (`.db` / `.sqlite`):** Opened strictly read-only (`SQLITE_OPEN_READ_ONLY`); WAL-safe `VACUUM INTO` snapshot staged read-only (`0o400`) for offline execution.
-   - **Excel / ODS (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`):** Parsed locally with `calamine` (MIT); Excel serial dates convert to ISO `YYYY-MM-DD`; workbook document properties, author metadata, macros, comments, and unselected sheets are stripped — only the selected sheet's extracted rows are materialized as clean UTF-8 CSV or clean SQLite tables for offline execution.
+   - **Excel / ODS (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`):** Parsed locally with `calamine` (MIT); Excel serial dates convert to ISO `YYYY-MM-DD`; workbook document properties, author metadata, macros, comments, and unselected sheets are stripped, and only the selected sheet's extracted rows are materialized as clean UTF-8 CSV or clean SQLite tables for offline execution.
    - **PDF (`.pdf`):** Local vector text-layer table extractor (`lopdf`, MIT) decodes `BT`/`ET` positioned text spans (`Tm`, `Td`, `TD`, `T*`, `TL`, `Tj`, `TJ`, `'`, `"`), clusters `(x, y)` coordinates into rows/columns, deduplicates repeated multi-page table headers, and completely ignores PDF `/Info` metadata (`/Author`, `/Title`, `/Keywords`, XMP streams). Scanned image-only PDFs fail closed with a clear typed error.
 
 2. **Inferred Types (`ColumnType`):**
@@ -98,8 +98,8 @@ When two or more tables are loaded (via `--join` in the CLI or multi-file drop i
      - at least one value occurs `>= k_anonymity_threshold` times (default `k = 5`), AND
      - no value resembles a structured secret/PII pattern (email `@`, SSN `ddd-dd-dddd`, long digit runs `>= 9` digits).
      - **Suppression rule:** ONLY categories occurring `>= k_anonymity_threshold` times are included in `allowed_categories`; rarer categories are dropped silently.
-   - `identifier_redacted`: High-uniqueness column (e.g., `distinct_ratio >= 85%` on tables with `>= 5` rows, or column names matching common ID/name/email/phone/address/SSN/card/tax-ID patterns) — **zero raw values or bounds emitted**.
-   - `free_text`: General string column — emits only `null_pct` and coarsened `approx_max_len` (rounded up to bucket), **zero raw strings emitted**.
+   - `identifier_redacted`: High-uniqueness column (e.g., `distinct_ratio >= 85%` on tables with `>= 5` rows, `>= 16`-digit pure integers, or column names matching common ID/name/email/phone/address/SSN/card/tax-ID patterns), with **zero raw values or bounds emitted**.
+   - `free_text`: General string column; emits only `null_pct` and coarsened `approx_max_len` (rounded up to bucket), with **zero raw strings emitted**.
 
 3. **Coarse Numeric Bounds (Outlier Protection):**
    - Exact `min` and `max` of salary/invoice columns can identify a specific executive or transaction.
@@ -157,7 +157,7 @@ session.spindle (ZIP archive)
 ```
 
 Privacy & safety invariants:
-- `manifest.json` ALWAYS sets `"includes_raw_private_inputs": false` — raw private source files (`.csv`, `.xlsx`, `.db`, `.pdf`) are **never** packaged into `.spindle` archives, and `build_spindle_bundle` validates that `envelope_json` is valid JSON matching `smokeglass-envelope-v1` or `smokeglass-workspace-envelope-v1` (failing closed on raw CSV or unverified JSON).
+- `manifest.json` ALWAYS sets `"includes_raw_private_inputs": false`: raw private source files (`.csv`, `.xlsx`, `.db`, `.pdf`) are **never** packaged into `.spindle` archives, and `build_spindle_bundle` validates that `envelope_json` is valid JSON matching `smokeglass-envelope-v1` or `smokeglass-workspace-envelope-v1` (failing closed on raw CSV or unverified JSON).
 - Every artifact filename is validated against path traversal (`..`, `/`, `\`, `:`, control characters, NUL bytes).
 - Every entry in `manifest.json` includes exact byte length and SHA-256 digest.
 

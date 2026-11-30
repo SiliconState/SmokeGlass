@@ -8,7 +8,7 @@ labels: bug
 - `smokeglass --version`:
 - OS / Browser / Rust version:
 
-## Steps to Reproduce (use synthetic sample data ONLY — never paste real private data!)
+## Steps to Reproduce (use synthetic sample data ONLY; never paste real private data!)
 1.
 2.
 

@@ -1,4 +1,4 @@
-//! Library modules for `smokeglass-cli` — local tabular readers (CSV/TSV/SQLite/Excel/PDF),
+//! Library modules for `smokeglass-cli`: local tabular readers (CSV/TSV/SQLite/Excel/PDF),
 //! Airlock-gated LLM client, offline sandboxed Python runner, and end-to-end multi-table pipeline.
 
 pub mod input;

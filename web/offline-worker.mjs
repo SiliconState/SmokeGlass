@@ -1,5 +1,5 @@
 /**
- * Smokeglass Offline Execution Web Worker (Milestone M2).
+ * SmokeGlass Offline Execution Web Worker.
  *
  * Security invariants:
  * 1. Immediately strips and freezes all network-capable globals (`fetch`, `XMLHttpRequest`,

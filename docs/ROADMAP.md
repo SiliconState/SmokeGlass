@@ -1,4 +1,4 @@
-# SmokeGlass — Roadmap
+# SmokeGlass Roadmap
 
 ## Shipped Capabilities
 
@@ -17,7 +17,7 @@
 - Offline local Python sandbox (`OfflineRunner`) combining Linux `unshare --user --net` network namespaces, closure-sealed PEP 578 `sys.addaudithook` restrictions, stripped child environment, read-only staged inputs, and bounded 2-turn traceback-scrubbed repairs.
 - Standalone `report` HTML exporter and `export-spindle` bundler.
 
-### Zero-Server Browser Workbench — *The Airlock Chamber* (`wasm/`, `web/`)
+### Zero-Server Browser Workbench: *The Airlock Chamber* (`wasm/`, `web/`)
 - Safe `#![forbid(unsafe_code)]` WebAssembly JSON-RPC bridge (`web/wasm/smokeglass.wasm`, minimal non-I/O WASI imports only).
 - Architectural split-chamber UI (`Private Vault | Frosted Airlock Membrane | Through the Glass & Offline Bench`) with Daylight Paper (light) and Smoked Noir (dark) themes, visual Frosted Silhouettes, Raw Eyes-Only Peek, live WASM wire scanner, and slide-over Egress Audit Ledger.
 - Zero-dependency read-only analytical SQL engine (`web/sql-engine.mjs`) inside a network-locked Web Worker (`web/offline-worker.mjs`) with interactive SVG charts, metric switching, offline HTML report download, and `.spindle` export.

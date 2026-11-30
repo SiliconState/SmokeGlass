@@ -1,4 +1,4 @@
-//! Open `.spindle` bundle exporter (Milestone M4 — Zero Cross-Repo Coupling).
+//! Open `.spindle` bundle exporter (zero cross-repo coupling).
 //!
 //! Exports a completed local offline analysis session into a standard ZIP archive with a
 //! `.spindle` extension and open JSON manifest (`spindle-bundle-v1`), enabling power users

@@ -1,15 +1,15 @@
 //! Offline local Python execution sandbox (`docs/KICKOFF.md` #4, `docs/RISK_REGISTER.md` SG-006).
 //!
 //! Defense-in-depth layers:
-//! 1. **Linux Kernel Network Namespace (`unshare --user --net`)** when available — eliminates
+//! 1. **Linux Kernel Network Namespace (`unshare --user --net`)** when available: eliminates
 //!    all external network interfaces and routes at the OS kernel boundary.
-//! 2. **Python `sitecustomize.py` PEP 578 Audit Hook + `socket` Blocker** — permanently blocks
+//! 2. **Python `sitecustomize.py` PEP 578 Audit Hook + `socket` Blocker**: permanently blocks
 //!    `socket.*`, `urllib.*`, `http.client.*`, `ftplib.*`, `smtplib.*`, `subprocess.*`,
 //!    `os.system`/`os.exec`/`os.spawn`/`os.fork`, `ctypes.dlopen`, `sqlite3.enable_load_extension`,
 //!    `os.symlink`/`os.link`, `sqlite3.connect` outside the staged input/output dirs, and ALL
 //!    filesystem writes/mutations (including `open`, `os.open` flags, `PathLike`, `os.remove`,
 //!    `os.rename`, `os.chmod`, `os.truncate`) outside `SMOKEGLASS_OUTPUT_DIR` / `TMPDIR`.
-//! 3. **Sanitized Environment & Read-Only Staged Input** — clears parent env vars (so LLM API
+//! 3. **Sanitized Environment & Read-Only Staged Input**: clears parent env vars (so LLM API
 //!    keys and host credentials never enter the child process), stages a read-only (`0o400`) copy
 //!    of the private input file (using WAL-safe `VACUUM INTO` snapshots for SQLite), enforces an
 //!    execution timeout, caps captured stdout/stderr, and refuses symlinks when exporting outputs.

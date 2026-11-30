@@ -1,4 +1,4 @@
-# `smokeglass` — Architecture
+# `smokeglass`: Architecture
 
 ## 1. Blindfolded Local AI Pipeline
 
@@ -41,8 +41,8 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Pure Core** | `core/` (`smokeglass-core`, native + `wasm32-unknown-unknown`) | Local CSV/TSV/table profiler, k-anonymity & coarse-bound sanitizer, schema-only `WorkspaceEnvelope` join hints, deterministic synthetic row generator (`&TableProfile` only), `AirlockGate` multi-encoding leak detector (`from_tables`), traceback scrubber, `smokeglass-egress-log-v1` schema, self-contained HTML dashboard renderer (`render_html_report`), pure-Rust stored ZIP writer, and `.spindle` bundle builder (`spindle-bundle-v1`) | **Zero I/O** (pure Rust, `#![forbid(unsafe_code)]`, runs identically in CLI and browser WASM) |
 | **Native CLI** | `cli/` (`smokeglass` binary) | Local file I/O (CSV, TSV, read-only SQLite `.db`, multi-sheet Excel `.xlsx`/`.ods` via `calamine`, vector text-layer `.pdf` via `lopdf`), multi-table `--join` materialization, `AirlockedTransport` LLM HTTP client, network-isolated local Python runner, audit log writer (`egress.ndjson`), `report` HTML exporter, and `export-spindle` bundler | Outbound network ONLY through `AirlockedTransport` + `AirlockGate`; execution sandbox has **zero network** |
-| **WASM Bridge** | `wasm/` (`smokeglass-wasm`, `wasm32-wasip1` -> `web/wasm/smokeglass.wasm`) | Safe `#![forbid(unsafe_code)]` JSON-over-stdio RPC wrapper exposing all `smokeglass-core` functions to browsers and Node.js | **Minimal non-I/O WASI imports only** (`environ_get`, `environ_sizes_get`, `fd_read`, `fd_write`, `proc_exit`, plus read-only `clock_time_get`/`sched_yield` when emitted by `std`) — zero filesystem or network syscalls |
-| **Zero-Server Web App** | `web/` (100% static GitHub Pages compatible — *The Airlock Chamber*) | Architectural split-chamber UI (`Private Vault | Frosted Airlock Membrane | Through the Glass & Offline Bench`) with Daylight Paper / Smoked Noir light & dark themes, multi-file drag-and-drop into browser RAM, visual Frosted Silhouettes + Raw Eyes-Only Peek, real-time green/red Rust WASM **Airlock Byte Inspector**, slide-over Egress Audit Ledger, optional RAM-only BYOK LLM client, offline analytical SQL engine (`sql-engine.mjs`) inside locked Web Worker (`offline-worker.mjs`), interactive SVG charts with metric switching, offline HTML dashboard download, and `.spindle` archive export | Static files only — zero backend server, zero external CDNs; offline worker strips & freezes all network globals before receiving data |
+| **WASM Bridge** | `wasm/` (`smokeglass-wasm`, `wasm32-wasip1` -> `web/wasm/smokeglass.wasm`) | Safe `#![forbid(unsafe_code)]` JSON-over-stdio RPC wrapper exposing all `smokeglass-core` functions to browsers and Node.js | **Minimal non-I/O WASI imports only** (`environ_get`, `environ_sizes_get`, `fd_read`, `fd_write`, `proc_exit`, plus read-only `clock_time_get`/`sched_yield` when emitted by `std`), with zero filesystem or network syscalls |
+| **Zero-Server Web App** | `web/` (100% static GitHub Pages compatible, *The Airlock Chamber*) | Architectural split-chamber UI (`Private Vault | Frosted Airlock Membrane | Through the Glass & Offline Bench`) with Daylight Paper / Smoked Noir light & dark themes, multi-file drag-and-drop into browser RAM, visual Frosted Silhouettes + Raw Eyes-Only Peek, real-time green/red Rust WASM **Airlock Byte Inspector**, slide-over Egress Audit Ledger, optional RAM-only BYOK LLM client, offline analytical SQL engine (`sql-engine.mjs`) inside locked Web Worker (`offline-worker.mjs`), interactive SVG charts with metric switching, offline HTML dashboard download, and `.spindle` archive export | Static files only (zero backend server, zero external CDNs); offline worker strips & freezes all network globals before receiving data |
 
 ---
 
@@ -58,7 +58,7 @@ A subtle failure mode in "schema-only" AI tools happens on **Turn 2 (Error Repai
 1. Turn 1: LLM receives only schema + fake rows and writes `float(row["amount"])`.
 2. Local sandbox runs that code on real data and throws:
    `ValueError: could not convert string to float: 'CONFIDENTIAL_CLIENT_ACME_WIRE_9912'`
-3. A naive tool forwards that traceback back to the LLM to ask for a fix — **leaking real private cell values on Turn 2!**
+3. A naive tool forwards that traceback back to the LLM to ask for a fix, **leaking real private cell values on Turn 2!**
 
 In `smokeglass` (both CLI and Browser Edition), **every execution error** passes through:
 1. `airlock::scrub_traceback(...)` (redacts local directory prefixes to `<LOCAL_PATH>/basename`, strips single- and double-quoted value literals while keeping English contractions intact, replaces raw indexed private tokens with `<REDACTED_VALUE>`), AND

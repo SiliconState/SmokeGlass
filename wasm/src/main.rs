@@ -1,4 +1,4 @@
-//! `smokeglass-wasm` — Safe WebAssembly (`wasm32-wasip1`) JSON-RPC entrypoint for the
+//! `smokeglass-wasm`: safe WebAssembly (`wasm32-wasip1`) JSON-RPC entrypoint for the
 //! zero-server static browser app (`web/`).
 //!
 //! Reads a single JSON request from `stdin`, executes pure `smokeglass-core` profiling,
@@ -384,7 +384,7 @@ fn handle_request(raw_json: &str) -> String {
                 &ReportConfig {
                     title,
                     subtitle: subtitle.unwrap_or_else(|| {
-                        "Generated locally in-browser — zero private rows transmitted".to_owned()
+                        "Generated locally in-browser (zero private rows transmitted)".to_owned()
                     }),
                     privacy_receipt,
                 },

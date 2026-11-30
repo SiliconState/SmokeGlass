@@ -968,7 +968,7 @@ sys.exit(1)
         "unexpected error: {err}"
     );
 
-    // Mock server received ONLY Turn 1 — Turn 2 was aborted BEFORE hitting the wire!
+    // Mock server received ONLY Turn 1; Turn 2 was aborted BEFORE hitting the wire!
     assert_eq!(server.captured()?.len(), 1);
 
     // Audit log recorded Turn 1 allow + Turn 2 block (without echoing the smuggled payload).

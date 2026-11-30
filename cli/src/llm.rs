@@ -19,7 +19,7 @@ use smokeglass_core::{
 
 use crate::input::InputFormat;
 
-/// Supported cloud LLM API wire protocols (BYOK — user supplies own API key from env).
+/// Supported cloud LLM API wire protocols (BYOK: user supplies own API key from env).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProvider {
     OpenAi,
@@ -347,15 +347,22 @@ impl AirlockedTransport {
         }
 
         // 4. Verify API key BEFORE asking for interactive approval or writing an `allow` send record.
-        let api_key = self
+        // Local loopback endpoints (e.g., Ollama, vLLM, LM Studio) may omit an API key.
+        let api_key = match self
             .config
             .api_key
             .as_deref()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| LlmError::MissingApiKey {
-                env_var: self.config.api_key_env_name.clone(),
-            })?
-            .to_owned();
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            Some(k) => k.to_owned(),
+            None if is_loopback_endpoint(&self.config.endpoint_url) => String::new(),
+            None => {
+                return Err(LlmError::MissingApiKey {
+                    env_var: self.config.api_key_env_name.clone(),
+                });
+            }
+        };
 
         // 5. Optional interactive Airlock Byte Inspector confirmation (`--inspect`).
         if let Some(confirm) = confirm_before_send.as_mut() {
@@ -395,11 +402,28 @@ impl AirlockedTransport {
             .header("Accept", "application/json");
 
         req = match self.config.provider {
-            LlmProvider::OpenAi => req.header("Authorization", &format!("Bearer {api_key}")),
-            LlmProvider::Anthropic => req
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01"),
-            LlmProvider::Gemini => req.header("x-goog-api-key", api_key),
+            LlmProvider::OpenAi => {
+                if api_key.is_empty() {
+                    req
+                } else {
+                    req.header("Authorization", &format!("Bearer {api_key}"))
+                }
+            }
+            LlmProvider::Anthropic => {
+                let r = req.header("anthropic-version", "2023-06-01");
+                if api_key.is_empty() {
+                    r
+                } else {
+                    r.header("x-api-key", api_key)
+                }
+            }
+            LlmProvider::Gemini => {
+                if api_key.is_empty() {
+                    req
+                } else {
+                    req.header("x-goog-api-key", api_key)
+                }
+            }
         };
 
         let mut resp = req
@@ -444,7 +468,7 @@ pub fn build_analysis_prompts(
         .map_err(|e| LlmError::Serialize(e.to_string()))?;
 
     let system_prompt = "\
-You are a blindfolded data analysis assistant. You NEVER receive real private rows — only a \
+You are a blindfolded data analysis assistant. You NEVER receive real private rows, only a \
 frosted schema envelope (`smokeglass-envelope-v1`) and synthetic placeholder rows.\n\
 Write a clean, self-contained Python 3 script using the Python standard library (`csv`, `sqlite3`, \
 `json`, `math`, `statistics`, `collections`, `datetime`, `pathlib`, `os`).\n\
@@ -489,7 +513,7 @@ pub fn build_workspace_analysis_prompts(
         .map_err(|e| LlmError::Serialize(e.to_string()))?;
 
     let system_prompt = "\
-You are a blindfolded multi-table data analysis assistant. You NEVER receive real private rows — \
+You are a blindfolded multi-table data analysis assistant. You NEVER receive real private rows, \
 only a frosted workspace envelope (`smokeglass-workspace-envelope-v1`), synthetic placeholder \
 rows, and schema-only join hints.\n\
 Write a clean, self-contained Python 3 script using the Python standard library (`sqlite3`, `csv`, \
@@ -813,9 +837,49 @@ fn format_unix_secs_rfc3339(total_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Returns true only for explicit HTTP loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
+/// where local OpenAI-compatible servers (Ollama, vLLM, LM Studio) do not require an API key.
+fn is_loopback_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if let Some(after) = rest.strip_prefix(host)
+            && (after.is_empty() || after.starts_with(':') || after.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_endpoint_detector_allows_local_only() {
+        assert!(is_loopback_endpoint(
+            "http://127.0.0.1:11434/v1/chat/completions"
+        ));
+        assert!(is_loopback_endpoint(
+            "http://localhost:8000/v1/chat/completions"
+        ));
+        assert!(is_loopback_endpoint(
+            "http://[::1]:11434/v1/chat/completions"
+        ));
+        assert!(is_loopback_endpoint("http://127.0.0.1/api"));
+        assert!(!is_loopback_endpoint("http://localhost.evil.example/v1"));
+        assert!(!is_loopback_endpoint("http://127.0.0.1.evil.example/v1"));
+        assert!(!is_loopback_endpoint(
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(!is_loopback_endpoint(
+            "https://127.0.0.1:11434/v1/chat/completions"
+        ));
+    }
 
     #[test]
     fn utc_rfc3339_formats_known_epochs_accurately() {

@@ -1,4 +1,4 @@
-//! `smokeglass` CLI — Blindfolded Local AI (frosted CSV/TSV/SQLite/Excel/PDF profiling,
+//! `smokeglass` CLI: Blindfolded Local AI (frosted CSV/TSV/SQLite/Excel/PDF profiling,
 //! multi-table join workspaces, Airlock Byte Inspector, Airlock-gated LLM client, network-disabled
 //! offline local runner, self-contained offline HTML reports, and `.spindle` bundle export).
 
@@ -955,7 +955,7 @@ fn cmd_report(args: &[String]) -> ExitCode {
     let mut csv_path: Option<PathBuf> = None;
     let mut out_html: Option<PathBuf> = None;
     let mut title = "Smokeglass Offline Dashboard".to_owned();
-    let mut subtitle = "Generated locally — zero private rows transmitted to cloud APIs".to_owned();
+    let mut subtitle = "Generated locally (zero private rows transmitted to cloud APIs)".to_owned();
     let mut egress_log: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -1290,7 +1290,7 @@ fn print_airlock_inspector(inspection: &OutboundInspection) {
     );
     if !inspection.flagged_headers.is_empty() {
         eprintln!(
-            "HEADER WARN  : SG-005 — header(s) resemble PII: {}",
+            "HEADER WARN  : SG-005: header(s) resemble PII: {}",
             inspection.flagged_headers.join(", ")
         );
     }
@@ -1339,7 +1339,7 @@ fn print_run_usage() {
 
 fn print_help() {
     println!(
-        "smokeglass {VERSION} — Blindfolded Local AI (frosted schemas + Airlock byte inspector + offline sandbox)\n\
+        "smokeglass {VERSION}: Blindfolded Local AI (frosted schemas + Airlock byte inspector + offline sandbox)\n\
          \n\
          USAGE:\n\
            smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty]\n\
