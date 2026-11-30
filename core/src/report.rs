@@ -74,10 +74,10 @@ pub fn render_html_report(table: &RawTable, config: &ReportConfig) -> String {
 
     let receipt_html = match &config.privacy_receipt {
         Some(r) => {
-            let hash_preview = r
-                .sha256_hashes
-                .first()
-                .map_or("none", |h| h.get(..16).unwrap_or(h.as_str()));
+            let hash_preview = r.sha256_hashes.first().map_or_else(
+                || "none".to_owned(),
+                |h| format!("{}…", h.get(..16).unwrap_or(h.as_str())),
+            );
             format!(
                 "<div class=\"receipt\">\
                  <span class=\"pill ok\">AIRLOCK VERIFIED · 0 PRIVATE ROWS SENT</span>\
@@ -85,13 +85,13 @@ pub fn render_html_report(table: &RawTable, config: &ReportConfig) -> String {
                  <span>Allowed sends: <strong>{}</strong></span>\
                  <span>Blocked leaks: <strong>{}</strong></span>\
                  <span>Outbound bytes: <strong>{}</strong></span>\
-                 <span>SHA-256: <code>{}…</code></span>\
+                 <span>SHA-256: <code>{}</code></span>\
                  </div>",
                 escape_html(&r.schema),
                 r.allowed_sends,
                 r.blocked_attempts,
                 r.total_outbound_bytes,
-                escape_html(hash_preview),
+                escape_html(&hash_preview),
             )
         }
         None => String::from(
@@ -121,8 +121,40 @@ pub fn render_html_report(table: &RawTable, config: &ReportConfig) -> String {
   --muted: #8b949e;
   --accent: #3fb950;
   --accent-2: #58a6ff;
+  --danger: #f85149;
   --warn: #d29922;
+  --tooltip-bg: #0d1117;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}}
+@media (prefers-color-scheme: light) {{
+  :root:not([data-theme="dark"]) {{
+    color-scheme: light;
+    --bg: #f4f7fb;
+    --panel: #ffffff;
+    --panel-2: #f1f5f9;
+    --border: #d0dae7;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #1a7f37;
+    --accent-2: #0969da;
+    --danger: #cf222e;
+    --warn: #9a6700;
+    --tooltip-bg: #ffffff;
+  }}
+}}
+:root[data-theme="light"] {{
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --panel: #ffffff;
+  --panel-2: #f1f5f9;
+  --border: #d0dae7;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #1a7f37;
+  --accent-2: #0969da;
+  --danger: #cf222e;
+  --warn: #9a6700;
+  --tooltip-bg: #ffffff;
 }}
 * {{ box-sizing: border-box; }}
 body {{
@@ -137,6 +169,7 @@ header {{
   border-bottom: 1px solid var(--border);
   background: var(--panel);
 }}
+.header-top {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }}
 header h1 {{ margin: 0 0 4px; font-size: 20px; }}
 header p {{ margin: 0; color: var(--muted); font-size: 13px; }}
 .receipt {{
@@ -207,18 +240,19 @@ button:hover {{ border-color: var(--accent-2); }}
 .chart-wrap {{ padding: 16px; overflow-x: auto; position: relative; }}
 #chart-svg {{ width: 100%; min-width: 520px; height: 280px; display: block; }}
 .bar {{ fill: var(--accent-2); transition: opacity 0.15s; }}
-.bar.neg {{ fill: #f85149; }}
+.bar.neg {{ fill: var(--danger); }}
 .bar:hover {{ fill: var(--accent); }}
 .tooltip {{
   position: fixed;
   pointer-events: none;
-  background: #0d1117;
+  background: var(--tooltip-bg);
   border: 1px solid var(--accent-2);
   color: var(--text);
   padding: 6px 10px;
   border-radius: 5px;
   font-family: var(--mono);
   font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
   display: none;
   z-index: 10;
 }}
@@ -239,8 +273,13 @@ tr:hover td {{ background: rgba(88, 166, 255, 0.06); }}
 </head>
 <body>
 <header>
-  <h1>{title_html}</h1>
-  <p>{subtitle_html}</p>
+  <div class="header-top">
+    <div>
+      <h1>{title_html}</h1>
+      <p>{subtitle_html}</p>
+    </div>
+    <button id="theme-toggle" type="button" aria-label="Toggle light and dark theme">Light / Dark</button>
+  </div>
   {receipt_html}
 </header>
 <main>
@@ -303,6 +342,19 @@ const REPORT_DATA = {safe_script_json};
   const rowStatus = document.getElementById("row-status");
   const filterInput = document.getElementById("filter-input");
   const downloadBtn = document.getElementById("download-csv");
+  const themeBtn = document.getElementById("theme-toggle");
+
+  let currentTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  function applyTheme(t) {{
+    currentTheme = t === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", currentTheme);
+    themeBtn.textContent = currentTheme === "light" ? "Dark Mode" : "Light Mode";
+  }}
+  applyTheme(currentTheme);
+  themeBtn.addEventListener("click", () => {{
+    applyTheme(currentTheme === "light" ? "dark" : "light");
+    if (numericCols.length > 0) renderChart(Number(metricSelect.value));
+  }});
 
   function fmtNum(n) {{
     if (!Number.isFinite(n)) return "0";
@@ -310,19 +362,29 @@ const REPORT_DATA = {safe_script_json};
     return Number.isInteger(n) ? String(n) : n.toFixed(2);
   }}
 
+  function pickDefaultMetric() {{
+    if (numericCols.length <= 1) return numericCols[0];
+    const preferred = numericCols.find((idx) =>
+      /(total|revenue|amount|sum|salary|sales|profit|price|cost|spend|balance|value)/i.test(headers[idx] || "")
+    );
+    return preferred !== undefined ? preferred : numericCols[0];
+  }}
+
+  const defaultMetric = numericCols.length > 0 ? pickDefaultMetric() : 0;
+
   if (numericCols.length > 0) {{
-    const firstMetric = numericCols[0];
     let sum = 0;
-    let count = 0;
     for (const r of allRows) {{
-      const v = Number(r[firstMetric]);
-      if (Number.isFinite(v)) {{ sum += v; count += 1; }}
+      const cell = String(r[defaultMetric] ?? "").trim();
+      if (cell === "") continue;
+      const v = Number(cell);
+      if (Number.isFinite(v)) sum += v;
     }}
     const kpi = document.createElement("div");
     kpi.className = "kpi";
     const lbl = document.createElement("div");
     lbl.className = "label";
-    lbl.textContent = "Sum (" + (headers[firstMetric] || "metric") + ")";
+    lbl.textContent = "Sum (" + (headers[defaultMetric] || "metric") + ")";
     const val = document.createElement("div");
     val.className = "val";
     val.textContent = fmtNum(sum);
@@ -335,6 +397,10 @@ const REPORT_DATA = {safe_script_json};
     while (chartSvg.firstChild) chartSvg.removeChild(chartSvg.firstChild);
     if (numericCols.length === 0 || filteredRows.length === 0) {{
       chartSvg.style.display = "none";
+      chartEmpty.textContent =
+        numericCols.length === 0
+          ? "No numeric columns detected for charting."
+          : "No matching rows for current filter.";
       chartEmpty.style.display = "block";
       return;
     }}
@@ -347,37 +413,67 @@ const REPORT_DATA = {safe_script_json};
       value: Number(r[colIdx]) || 0
     }}));
     const maxVal = Math.max(1e-9, ...points.map((p) => Math.abs(p.value)));
-    const W = 900, H = 260, padL = 64, padR = 20, padT = 20, padB = 56;
+    const W = 900, H = 260, padL = 78, padR = 20, padT = 20, padB = 56;
     chartSvg.setAttribute("viewBox", "0 0 " + W + " " + H);
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const barSlot = plotW / Math.max(1, points.length);
     const barW = Math.max(6, barSlot * 0.72);
 
+    const cs = getComputedStyle(document.documentElement);
+    const borderColor = cs.getPropertyValue("--border").trim() || "#30363d";
+    const mutedColor = cs.getPropertyValue("--muted").trim() || "#8b949e";
     const axis = document.createElementNS(ns, "line");
     axis.setAttribute("x1", padL);
     axis.setAttribute("y1", padT + plotH);
     axis.setAttribute("x2", W - padR);
     axis.setAttribute("y2", padT + plotH);
-    axis.setAttribute("stroke", "#30363d");
+    axis.setAttribute("stroke", borderColor);
     chartSvg.appendChild(axis);
+
+    const yAxis = document.createElementNS(ns, "line");
+    yAxis.setAttribute("x1", padL);
+    yAxis.setAttribute("y1", padT);
+    yAxis.setAttribute("x2", padL);
+    yAxis.setAttribute("y2", padT + plotH);
+    yAxis.setAttribute("stroke", borderColor);
+    chartSvg.appendChild(yAxis);
+
+    [
+      {{ y: padT + 8, label: fmtNum(maxVal) }},
+      {{ y: padT + plotH, label: "0" }}
+    ].forEach((tick) => {{
+      const t = document.createElementNS(ns, "text");
+      t.setAttribute("x", String(padL - 8));
+      t.setAttribute("y", String(tick.y));
+      t.setAttribute("fill", mutedColor);
+      t.setAttribute("font-size", "10");
+      t.setAttribute("font-family", "monospace");
+      t.setAttribute("text-anchor", "end");
+      t.textContent = tick.label;
+      chartSvg.appendChild(t);
+    }});
 
     points.forEach((pt, idx) => {{
       const h = (Math.abs(pt.value) / maxVal) * plotH;
+      const barH = Math.max(2, h);
       const x = padL + idx * barSlot + (barSlot - barW) / 2;
-      const y = padT + plotH - h;
+      const y = padT + plotH - barH;
       const rect = document.createElementNS(ns, "rect");
       rect.setAttribute("class", pt.value < 0 ? "bar neg" : "bar");
       rect.setAttribute("x", x.toFixed(1));
       rect.setAttribute("y", y.toFixed(1));
       rect.setAttribute("width", barW.toFixed(1));
-      rect.setAttribute("height", Math.max(2, h).toFixed(1));
+      rect.setAttribute("height", barH.toFixed(1));
       rect.setAttribute("rx", "3");
       rect.addEventListener("mousemove", (ev) => {{
-        tooltip.style.display = "block";
-        tooltip.style.left = (ev.clientX + 12) + "px";
-        tooltip.style.top = (ev.clientY - 28) + "px";
         tooltip.textContent = pt.label + ": " + fmtNum(pt.value);
+        tooltip.style.display = "block";
+        const tipW = tooltip.offsetWidth || 200;
+        const left = Math.max(8, Math.min(ev.clientX + 12, window.innerWidth - tipW - 8));
+        const top = Math.max(8, ev.clientY - 28);
+        tooltip.style.left = left + "px";
+        tooltip.style.top = top + "px";
       }});
       rect.addEventListener("mouseleave", () => {{ tooltip.style.display = "none"; }});
       chartSvg.appendChild(rect);
@@ -385,11 +481,12 @@ const REPORT_DATA = {safe_script_json};
       const text = document.createElementNS(ns, "text");
       text.setAttribute("x", (x + barW / 2).toFixed(1));
       text.setAttribute("y", String(padT + plotH + 16));
-      text.setAttribute("fill", "#8b949e");
+      text.setAttribute("fill", mutedColor);
       text.setAttribute("font-size", "10");
       text.setAttribute("font-family", "monospace");
       text.setAttribute("text-anchor", "middle");
-      text.textContent = pt.label.slice(0, 10);
+      const maxChars = points.length <= 10 ? 16 : 10;
+      text.textContent = pt.label.length > maxChars ? pt.label.slice(0, maxChars - 1) + "…" : pt.label;
       chartSvg.appendChild(text);
     }});
   }}
@@ -411,9 +508,10 @@ const REPORT_DATA = {safe_script_json};
   function applySort() {{
     if (sortCol < 0) return;
     filteredRows.sort((a, b) => {{
-      const av = a[sortCol] ?? "", bv = b[sortCol] ?? "";
-      const an = Number(av), bn = Number(bv);
-      if (av !== "" && bv !== "" && Number.isFinite(an) && Number.isFinite(bn)) {{
+      const av = String(a[sortCol] ?? ""), bv = String(b[sortCol] ?? "");
+      const at = av.trim(), bt = bv.trim();
+      const an = Number(at), bn = Number(bt);
+      if (at !== "" && bt !== "" && Number.isFinite(an) && Number.isFinite(bn)) {{
         return sortAsc ? an - bn : bn - an;
       }}
       return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
@@ -440,10 +538,11 @@ const REPORT_DATA = {safe_script_json};
       opt.textContent = headers[idx] || ("col_" + idx);
       metricSelect.appendChild(opt);
     }});
+    metricSelect.value = String(defaultMetric);
     metricSelect.addEventListener("change", () => renderChart(Number(metricSelect.value)));
-    renderChart(numericCols[0]);
+    renderChart(defaultMetric);
   }} else {{
-    metricSelect.style.display = "none";
+    if (metricSelect.parentElement) metricSelect.parentElement.style.display = "none";
     renderChart(0);
   }}
 
@@ -481,6 +580,21 @@ const REPORT_DATA = {safe_script_json};
     )
 }
 
+fn is_chartable_numeric_cell(s: &str) -> bool {
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    // Leading-zero codes (ZIP codes, padded account IDs) and 16+ digit integer IDs are codes, not metrics.
+    if unsigned.len() > 1
+        && unsigned.starts_with('0')
+        && unsigned.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if unsigned.len() >= 16 && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
 fn detect_numeric_columns(table: &RawTable) -> Vec<usize> {
     let mut out = Vec::new();
     for col_idx in 0..table.headers.len() {
@@ -493,7 +607,7 @@ fn detect_numeric_columns(table: &RawTable) -> Vec<usize> {
                     continue;
                 }
                 non_empty += 1;
-                if s.parse::<f64>().is_ok_and(f64::is_finite) {
+                if is_chartable_numeric_cell(s) {
                     numeric_count += 1;
                 }
             }
@@ -582,6 +696,13 @@ mod tests {
         assert!(!html.contains("</script><img"));
         assert!(html.contains("Payroll &lt;Dashboard&gt;"));
         assert!(html.contains("AIRLOCK VERIFIED"));
+        assert!(html.contains("data-theme=\"light\""));
+        assert!(html.contains("id=\"theme-toggle\""));
+
+        // Leading-zero ZIP codes and 18-digit account numbers must NOT be detected as numeric chart metrics.
+        let code_csv = "zip_code,account_no,total_revenue\n02138,123456789012345678,50000\n00501,987654321098765432,75000\n";
+        let code_raw = parse_csv(code_csv).map_err(|e| e.to_string())?;
+        assert_eq!(detect_numeric_columns(&code_raw), vec![2]);
         Ok(())
     }
 }

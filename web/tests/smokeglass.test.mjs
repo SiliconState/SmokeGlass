@@ -434,3 +434,91 @@ test("SQL engine supports GROUP BY ordinal/alias, LEFT JOIN unqualified columns,
     /invalid frosted envelope/,
   );
 });
+
+test("Web Airlock Chamber UI satisfies DOM ID integrity, zero-CDN invariant, and light/dark theming", async () => {
+  const html = await readFile(fileURLToPath(new URL("../index.html", import.meta.url)), "utf8");
+  const css = await readFile(fileURLToPath(new URL("../style.css", import.meta.url)), "utf8");
+  const appJs = await readFile(fileURLToPath(new URL("../app.mjs", import.meta.url)), "utf8");
+
+  // 1. Every DOM ID referenced in initDomRefs() exists in web/index.html, and HTML has no duplicate IDs
+  const htmlIds = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const htmlIdSet = new Set(htmlIds);
+  assert.equal(htmlIds.length, htmlIdSet.size, "web/index.html contains duplicate element IDs");
+
+  const initMatch = appJs.match(/function initDomRefs\(\)\s*\{\s*const ids = \[([\s\S]*?)\];/);
+  assert.ok(initMatch, "initDomRefs() ids array not found in web/app.mjs");
+  const jsIds = [...initMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(jsIds.length >= 40, "expected full DOM ref list in initDomRefs()");
+  for (const id of jsIds) {
+    assert.ok(htmlIdSet.has(id), `web/app.mjs references missing DOM id #${id}`);
+  }
+
+  // 2. Zero external CDN/network assets in HTML & CSS
+  assert.ok(!/<script[^>]+src=["']https?:\/\//i.test(html), "external script CDN forbidden");
+  assert.ok(!/<link[^>]+href=["']https?:\/\//i.test(html), "external stylesheet CDN forbidden");
+  assert.ok(!/@import\s+url\(["']?https?:\/\//i.test(css), "external CSS @import forbidden");
+  assert.ok(html.includes('data-theme="light"'), "HTML should default to light mode");
+
+  // 3. Both light and dark themes are styled in web/style.css and exported HTML reports
+  assert.ok(css.includes(':root[data-theme="light"]'));
+  assert.ok(css.includes(':root[data-theme="dark"]'));
+  assert.ok(html.includes('id="theme-toggle-btn"'));
+
+  const wasm = await loadSmokeglassWasm();
+  const { html: reportHtml } = wasm.renderReport("dept,val\nEng,100\n", { title: "Theme Check" });
+  assert.ok(reportHtml.includes('data-theme="light"'));
+  assert.ok(reportHtml.includes('id="theme-toggle"'));
+
+  // Zero-row CSV still renders a valid self-contained offline HTML report cleanly
+  const { html: emptyHtml } = wasm.renderReport("dept,val\n", { title: "Empty Result" });
+  assert.ok(emptyHtml.includes("Empty Result"));
+  assert.ok(emptyHtml.includes("No matching rows for current filter."));
+});
+
+test("SQL engine handles multi-table join expressions, numeric/string join consistency, and multiline LIKE", () => {
+  const left = {
+    name: "left.csv",
+    sqlName: "left_t",
+    headers: ["id", "shift", "note"],
+    rows: [
+      ["10", "2", "line1\nsecret-tag\nline3"],
+      ["20", "5", "plain"],
+    ],
+  };
+  const right = {
+    name: "right.csv",
+    sqlName: "right_t",
+    headers: ["id", "code", "label"],
+    rows: [
+      ["8", "K10", "MatchedShift"],
+      ["15", "K20", "MatchedShift2"],
+    ],
+  };
+
+  // Multi-table expression on right side of `=` (`l.id = r.id + l.shift`) falls back cleanly instead of throwing
+  const shiftJoin = executeSqlQuery(
+    "SELECT l.id, r.label FROM left_t l INNER JOIN right_t r ON l.id = r.id + l.shift ORDER BY l.id",
+    [left, right],
+  );
+  assert.deepEqual(shiftJoin.rows, [
+    ["10", "MatchedShift"],
+    ["20", "MatchedShift2"],
+  ]);
+
+  // Hash-join matches numeric `l.id` (10) against string `SUBSTR(r.code, 2)` ("10")
+  const coercedJoin = executeSqlQuery(
+    "SELECT l.id, r.label FROM left_t l INNER JOIN right_t r ON l.id = SUBSTR(r.code, 2) ORDER BY l.id",
+    [left, right],
+  );
+  assert.deepEqual(coercedJoin.rows, [
+    ["10", "MatchedShift"],
+    ["20", "MatchedShift2"],
+  ]);
+
+  // LIKE matches across embedded newlines in quoted CSV fields
+  const multiLike = executeSqlQuery(
+    "SELECT id FROM left_t WHERE note LIKE '%secret-tag%'",
+    [left],
+  );
+  assert.deepEqual(multiLike.rows, [["10"]]);
+});

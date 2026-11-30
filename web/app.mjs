@@ -1,12 +1,13 @@
 /**
- * Smokeglass Zero-Server Browser Workbench (Milestones M2, M3, M4).
+ * Smokeglass — "The Airlock Chamber" Zero-Server Browser Workbench (M2, M3, M4).
  *
- * - Runs the real compiled Rust `smokeglass-core` profiler, Airlock Byte Inspector,
- *   traceback scrubber, offline HTML dashboard renderer, and `.spindle` bundler via
- *   `web/wasm/smokeglass.wasm`.
- * - Executes SQL queries strictly locally in `web/offline-worker.mjs` with network APIs
- *   disabled & frozen.
- * - Never persists API keys or private rows to localStorage/IndexedDB/cookies.
+ * Spatial architecture:
+ *   [Side A: Private Vault (RAM)] | [Frosted Airlock Membrane] | [Side B: Blindfolded View & Offline Bench]
+ *
+ * - Runs the compiled Rust `smokeglass-core` engine via `web/wasm/smokeglass.wasm`.
+ * - Executes SQL strictly locally in `web/offline-worker.mjs` with network APIs frozen.
+ * - Defaults to crisp architectural Light Mode ("Paper") with instant Dark Mode ("Smoke").
+ * - Zero external CDNs, zero localStorage writes, zero private rows ever cross the membrane.
  */
 
 import { loadSmokeglassWasm } from "./wasm-bridge.mjs";
@@ -42,6 +43,9 @@ const SYNTHETIC_DEMO_TABLES = [
     ].join("\n"),
   },
 ];
+
+const DEFAULT_DEMO_QUESTION =
+  "Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.";
 
 const DEFAULT_DEMO_SQL = `SELECT
   d.dept_name,
@@ -79,8 +83,9 @@ const state = {
   worker: null,
   workerReqId: 0,
   workerPending: new Map(),
-  rawTables: [], // [{ name, format, content }]
-  parsedTables: [], // [{ name, sqlName, headers, rows }]
+  rawTables: [],
+  parsedTables: [],
+  selectedVaultIndex: 0,
   profileResult: null,
   lastInspection: null,
   egressLog: [],
@@ -90,6 +95,14 @@ const state = {
   repairTurnsUsed: 0,
   maxRepairs: 2,
   llmInFlight: false,
+  theme: "light",
+  activeStage: "airlock", // "airlock" | "bench"
+  activeSubtab: "silhouette", // "silhouette" | "wire" | "envelope"
+  ledgerOpen: false,
+  copyResetTimer: null,
+  inspectDebounceTimer: null,
+  sqlRunEpoch: 0,
+  selectedChartMetricIdx: null,
 };
 
 const el = {};
@@ -101,51 +114,124 @@ function $(id) {
 function initDomRefs() {
   const ids = [
     "wasm-status", "worker-status", "token-status", "egress-status",
+    "ledger-open-btn", "ledger-count", "theme-toggle-btn",
     "dropzone", "file-input", "browse-btn", "sample-btn", "clear-btn",
-    "table-list", "header-warning",
+    "table-list", "header-warning", "vault-preview-meta", "vault-preview-wrap",
     "opt-k", "opt-rows", "opt-seed", "opt-strict",
-    "envelope-schema-label", "envelope-preview", "copy-envelope-btn",
-    "airlock-meter", "meter-title", "meter-detail", "leak-details",
-    "question-input", "outbound-payload", "reset-payload-btn", "inject-leak-btn",
-    "payload-bytes", "payload-sha",
-    "llm-provider", "llm-model", "llm-endpoint", "llm-apikey",
-    "send-llm-btn", "dry-run-log-btn", "llm-status",
-    "egress-log-box", "download-egress-btn",
-    "sql-editor", "probe-worker-btn", "run-sql-btn", "worker-probe-msg",
+    "airlock-membrane", "membrane-label",
+    "tab-airlock", "tab-bench", "bench-tab-sub", "view-airlock", "view-bench",
+    "airlock-meter", "meter-title", "meter-detail", "payload-bytes", "payload-sha",
+    "leak-details", "question-input", "inject-leak-btn", "reset-payload-btn", "dry-run-log-btn",
+    "subtab-silhouette", "subtab-wire", "subtab-envelope", "envelope-schema-label", "copy-envelope-btn",
+    "pane-silhouette", "pane-wire", "pane-envelope",
+    "silhouette-canvas", "outbound-payload", "envelope-preview",
+    "llm-provider", "llm-model", "llm-endpoint", "llm-apikey", "send-llm-btn", "llm-status",
+    "probe-worker-btn", "run-sql-btn", "worker-probe-msg", "sql-editor",
     "sql-error-box", "repair-llm-btn", "repair-counter", "scrubbed-error-text",
     "result-meta", "chart-container", "result-table-wrap",
     "export-csv-btn", "export-html-btn", "export-spindle-btn",
+    "ledger-backdrop", "ledger-drawer", "ledger-close-btn", "download-egress-btn", "egress-log-list",
   ];
   for (const id of ids) {
     el[id] = $(id);
   }
 }
 
+/* ---------------- THEME & NAVIGATION ---------------- */
+
+function applyTheme(theme) {
+  state.theme = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", state.theme);
+  el["theme-toggle-btn"].textContent = state.theme === "light" ? "☾ Smoke" : "☀ Paper";
+  el["theme-toggle-btn"].setAttribute(
+    "aria-label",
+    state.theme === "light" ? "Switch to smoked dark mode" : "Switch to daylight paper mode",
+  );
+  if (state.lastQueryResult) {
+    renderSvgChart(state.lastQueryResult.headers, state.lastQueryResult.rows);
+  }
+}
+
+function setActiveStage(stage) {
+  state.activeStage = stage === "bench" ? "bench" : "airlock";
+  const isAirlock = state.activeStage === "airlock";
+  el["tab-airlock"].classList.toggle("active", isAirlock);
+  el["tab-airlock"].setAttribute("aria-selected", String(isAirlock));
+  el["tab-bench"].classList.toggle("active", !isAirlock);
+  el["tab-bench"].setAttribute("aria-selected", String(!isAirlock));
+  el["view-airlock"].classList.toggle("hidden", !isAirlock);
+  el["view-bench"].classList.toggle("hidden", isAirlock);
+}
+
+function setActiveSubtab(sub) {
+  state.activeSubtab = sub;
+  for (const name of ["silhouette", "wire", "envelope"]) {
+    const active = name === sub;
+    el[`subtab-${name}`].classList.toggle("active", active);
+    el[`subtab-${name}`].setAttribute("aria-selected", String(active));
+    el[`pane-${name}`].classList.toggle("hidden", !active);
+  }
+}
+
+function toggleLedgerDrawer(open) {
+  const wasOpen = state.ledgerOpen;
+  state.ledgerOpen = Boolean(open);
+  el["ledger-backdrop"].classList.toggle("hidden", !state.ledgerOpen);
+  el["ledger-drawer"].classList.toggle("hidden", !state.ledgerOpen);
+  if (state.ledgerOpen && !wasOpen) {
+    el["ledger-close-btn"].focus();
+  } else if (!state.ledgerOpen && wasOpen) {
+    el["ledger-open-btn"].focus();
+  }
+}
+
+/* ---------------- WORKER ---------------- */
+
 function initWorker() {
-  const worker = new Worker(new URL("./offline-worker.mjs", import.meta.url), {
-    type: "module",
-  });
-  worker.addEventListener("message", (event) => {
-    const msg = event.data || {};
-    const pending = state.workerPending.get(msg.id);
-    if (!pending) return;
-    state.workerPending.delete(msg.id);
-    if (msg.ok) {
-      pending.resolve(msg.result);
-    } else {
-      pending.reject(new Error(msg.error || "Offline worker failed"));
-    }
-  });
-  worker.addEventListener("error", (err) => {
-    el["worker-status"].textContent = `Worker Error: ${err.message}`;
-    el["worker-status"].className = "pill pill-danger";
-  });
-  state.worker = worker;
-  el["worker-status"].textContent = "Offline Worker Locked";
-  el["worker-status"].className = "pill pill-ok";
+  try {
+    const worker = new Worker(new URL("./offline-worker.mjs", import.meta.url), {
+      type: "module",
+    });
+    worker.addEventListener("message", (event) => {
+      const msg = event.data || {};
+      const pending = state.workerPending.get(msg.id);
+      if (!pending) return;
+      state.workerPending.delete(msg.id);
+      if (msg.ok) {
+        pending.resolve(msg.result);
+      } else {
+        pending.reject(new Error(msg.error || "Offline worker failed"));
+      }
+    });
+    worker.addEventListener("error", (err) => {
+      const msg = err && err.message ? err.message : "Unexpected worker error";
+      el["worker-status"].textContent = "WORKER ERR";
+      el["worker-status"].className = "telemetry-chip chip-danger";
+      el["worker-probe-msg"].textContent = `Offline worker error: ${msg}`;
+      for (const pending of state.workerPending.values()) {
+        pending.reject(new Error(`Offline worker error: ${msg}`));
+      }
+      state.workerPending.clear();
+    });
+    state.worker = worker;
+    el["worker-status"].textContent = "NET-LOCKED WORKER";
+    el["worker-status"].className = "telemetry-chip chip-ok";
+  } catch (err) {
+    state.worker = null;
+    const msg = err && err.message ? err.message : String(err);
+    el["worker-status"].textContent = "WORKER UNAVAIL";
+    el["worker-status"].className = "telemetry-chip chip-danger";
+    el["worker-probe-msg"].textContent =
+      `Offline SQL worker could not start (${msg}). Serve web/ over http://127.0.0.1:8080/ instead of file://.`;
+  }
 }
 
 function callWorker(type, payload = {}) {
+  if (!state.worker) {
+    return Promise.reject(
+      new Error("Offline SQL worker is unavailable. Serve web/ over HTTP (e.g. http://127.0.0.1:8080/)."),
+    );
+  }
   return new Promise((resolve, reject) => {
     const id = ++state.workerReqId;
     state.workerPending.set(id, { resolve, reject });
@@ -153,20 +239,61 @@ function callWorker(type, payload = {}) {
   });
 }
 
-function parseNonNegInt(raw, fallback, minVal = 0) {
+/* ---------------- OPTIONS & PROFILING ---------------- */
+
+function parseClampedInt(raw, fallback, minVal = 0, maxVal = Number.MAX_SAFE_INTEGER) {
   if (raw === "" || raw === null || raw === undefined) return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(minVal, Math.floor(n));
+  return Math.min(maxVal, Math.max(minVal, Math.floor(n)));
 }
 
-function getProfileOptions() {
-  return {
-    k: parseNonNegInt(el["opt-k"].value, 5, 1),
-    rows: parseNonNegInt(el["opt-rows"].value, 5, 0),
-    seed: parseNonNegInt(el["opt-seed"].value, 42, 0),
+function getProfileOptions({ syncInputs = false } = {}) {
+  const opts = {
+    k: parseClampedInt(el["opt-k"].value, 5, 1, 1000),
+    rows: parseClampedInt(el["opt-rows"].value, 5, 0, 50),
+    seed: parseClampedInt(el["opt-seed"].value, 42, 0, Number.MAX_SAFE_INTEGER),
     strict: Boolean(el["opt-strict"].checked),
   };
+  if (syncInputs) {
+    el["opt-k"].value = String(opts.k);
+    el["opt-rows"].value = String(opts.rows);
+    el["opt-seed"].value = String(opts.seed);
+  }
+  return opts;
+}
+
+function setVaultActionButtonsDisabled(disabled) {
+  for (const id of [
+    "clear-btn",
+    "inject-leak-btn",
+    "reset-payload-btn",
+    "dry-run-log-btn",
+    "copy-envelope-btn",
+    "run-sql-btn",
+  ]) {
+    el[id].disabled = disabled;
+  }
+}
+
+function resetBenchOutputs({ clearSql = false } = {}) {
+  state.sqlRunEpoch += 1;
+  state.lastQueryResult = null;
+  state.lastScrubbedError = null;
+  state.repairTurnsUsed = 0;
+  state.selectedChartMetricIdx = null;
+  if (clearSql) {
+    el["sql-editor"].value = "";
+  }
+  el["sql-error-box"].classList.add("hidden");
+  el["result-meta"].textContent = "Not executed yet";
+  el["bench-tab-sub"].textContent = "Local SQL & Export";
+  el["chart-container"].innerHTML =
+    '<div class="empty-well">Run a SQL query offline to render local proportional charts and tabular outputs.</div>';
+  el["result-table-wrap"].innerHTML = "";
+  el["export-csv-btn"].disabled = true;
+  el["export-html-btn"].disabled = true;
+  el["export-spindle-btn"].disabled = true;
 }
 
 function buildSqlPromptPayload(question, profileRes) {
@@ -195,6 +322,7 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
     state.parsedTables = [];
     state.profileResult = null;
     state.lastInspection = null;
+    state.selectedVaultIndex = 0;
     renderEmptyState();
     return;
   }
@@ -211,17 +339,26 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
     return { ...t, sqlName };
   });
 
+  if (state.selectedVaultIndex >= state.parsedTables.length) {
+    state.selectedVaultIndex = 0;
+  }
+
   const prof = state.wasm.profile(state.rawTables, opts);
   state.profileResult = prof;
 
-  renderTableList();
-  el["envelope-schema-label"].textContent = prof.envelope_schema;
+  setVaultActionButtonsDisabled(false);
+  renderVaultTables();
+  renderVaultPreview();
+  renderFrostedSilhouette(prof);
+
+  el["envelope-schema-label"].textContent =
+    prof.envelope_schema === "smokeglass-workspace-envelope-v1" ? "workspace-v1" : "envelope-v1";
   el["envelope-preview"].textContent = prof.envelope_json;
-  el["token-status"].textContent = `${prof.indexed_token_count} private tokens indexed`;
+  el["token-status"].innerHTML = `<strong>${prof.indexed_token_count}</strong> tokens guarded`;
 
   if (prof.flagged_headers.length > 0) {
     el["header-warning"].textContent =
-      `WARNING (SG-005): Column header(s) resemble PII and should be reviewed before sending: ${prof.flagged_headers.join(", ")}`;
+      `SG-005 HEADER WARNING: Column header(s) resemble PII and should be reviewed before crossing the glass: ${prof.flagged_headers.join(", ")}`;
     el["header-warning"].classList.remove("hidden");
   } else {
     el["header-warning"].classList.add("hidden");
@@ -242,7 +379,23 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
   inspectCurrentPayload();
 }
 
+function scheduleInspectCurrentPayload() {
+  if (state.inspectDebounceTimer) {
+    clearTimeout(state.inspectDebounceTimer);
+    state.inspectDebounceTimer = null;
+  }
+  el["send-llm-btn"].disabled = true;
+  state.inspectDebounceTimer = setTimeout(() => {
+    state.inspectDebounceTimer = null;
+    inspectCurrentPayload();
+  }, 120);
+}
+
 function inspectCurrentPayload() {
+  if (state.inspectDebounceTimer) {
+    clearTimeout(state.inspectDebounceTimer);
+    state.inspectDebounceTimer = null;
+  }
   if (!state.wasm || state.rawTables.length === 0) {
     return null;
   }
@@ -257,22 +410,26 @@ function inspectCurrentPayload() {
   });
   state.lastInspection = inspection;
 
-  el["payload-bytes"].textContent = `${inspection.bytes} bytes`;
-  el["payload-sha"].textContent = `SHA-256: ${inspection.sha256.slice(0, 24)}…`;
+  el["payload-bytes"].textContent = `${inspection.bytes.toLocaleString()} B`;
+  el["payload-sha"].textContent = `SHA-256 ${inspection.sha256.slice(0, 16)}…`;
 
   if (inspection.verdict === "allow") {
-    el["airlock-meter"].className = "airlock-meter meter-allow";
-    el["meter-title"].textContent = "AIRLOCK ALLOW — 0 PRIVATE LEAKS DETECTED";
+    el["airlock-membrane"].className = "membrane membrane-allow";
+    el["membrane-label"].textContent = "AIRLOCK CLEAR · 0 LEAKS";
+    el["airlock-meter"].className = "verdict-banner verdict-allow";
+    el["meter-title"].textContent = "CLEAR · 0 PRIVATE CELLS IN OUTBOUND WIRE";
     el["meter-detail"].textContent =
-      `Scanned ${inspection.bytes} outbound byte(s) against ${inspection.indexed_token_count} indexed private token(s). Safe for approval.`;
+      `Verified ${inspection.bytes.toLocaleString()} outbound byte(s) against ${inspection.indexed_token_count} guarded private token(s).`;
     el["leak-details"].classList.add("hidden");
-    el["send-llm-btn"].disabled = false;
+    el["send-llm-btn"].disabled = state.llmInFlight;
   } else {
-    el["airlock-meter"].className = "airlock-meter meter-block";
+    el["airlock-membrane"].className = "membrane membrane-block";
+    el["membrane-label"].textContent = `AIRLOCK SEALED · ${inspection.leaks.length} LEAK(S)`;
+    el["airlock-meter"].className = "verdict-banner verdict-block";
     el["meter-title"].textContent =
-      `AIRLOCK BLOCK — ${inspection.leaks.length} PRIVATE LEAK(S) DETECTED`;
+      `SEALED · ${inspection.leaks.length} PRIVATE LEAK(S) INTERCEPTED`;
     el["meter-detail"].textContent =
-      "Outbound send is HARD-BLOCKED until every private cell reference is removed.";
+      "Transmission hard-blocked by Rust WASM until every private cell reference is removed.";
     renderLeakList(inspection.leaks);
     el["leak-details"].classList.remove("hidden");
     el["send-llm-btn"].disabled = true;
@@ -280,68 +437,276 @@ function inspectCurrentPayload() {
   return inspection;
 }
 
+/* ---------------- RENDERERS ---------------- */
+
+function renderEmptyState() {
+  el["table-list"].innerHTML =
+    '<div class="empty-well">Vault empty. Load a local file or run the 2-table demo.</div>';
+  el["vault-preview-meta"].textContent = "—";
+  el["vault-preview-wrap"].innerHTML =
+    '<div class="empty-well">Real rows stay visible only to you here — never across the glass.</div>';
+  el["silhouette-canvas"].innerHTML =
+    '<div class="empty-well">Load your files on the left to watch real private columns dissolve into frosted silhouettes, coarse bounds, k-anonymous tags, and synthetic placeholders.</div>';
+  el["header-warning"].classList.add("hidden");
+  el["envelope-schema-label"].textContent = "v1";
+  el["envelope-preview"].textContent = "Load data to generate the frosted schema envelope.";
+  el["outbound-payload"].value = "";
+  el["payload-bytes"].textContent = "0 B";
+  el["payload-sha"].textContent = "SHA-256 —";
+  el["airlock-membrane"].className = "membrane membrane-idle";
+  el["membrane-label"].textContent = "AIRLOCK STANDBY";
+  el["airlock-meter"].className = "verdict-banner verdict-idle";
+  el["meter-title"].textContent = "AIRLOCK STANDBY";
+  el["meter-detail"].textContent =
+    "Load data into the Private Vault to frost schemas and arm the Rust WASM scanner.";
+  el["leak-details"].classList.add("hidden");
+  el["token-status"].innerHTML = "<strong>0</strong> tokens guarded";
+  el["send-llm-btn"].disabled = true;
+  setVaultActionButtonsDisabled(true);
+  resetBenchOutputs({ clearSql: true });
+}
+
+function renderVaultTables({ focusSelected = false } = {}) {
+  el["table-list"].innerHTML = "";
+  let selectedRowEl = null;
+  state.parsedTables.forEach((t, idx) => {
+    const isSelected = idx === state.selectedVaultIndex;
+    const row = document.createElement("div");
+    row.className = `vault-file-row${isSelected ? " selected" : ""}`;
+    row.tabIndex = 0;
+    row.setAttribute("aria-current", isSelected ? "true" : "false");
+    if (isSelected) selectedRowEl = row;
+
+    const selectRow = (viaKeyboard = false) => {
+      state.selectedVaultIndex = idx;
+      renderVaultTables({ focusSelected: viaKeyboard });
+      renderVaultPreview();
+    };
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      selectRow(false);
+    });
+    row.addEventListener("keydown", (e) => {
+      if (e.target === row && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        selectRow(true);
+      }
+    });
+
+    const info = document.createElement("div");
+    info.className = "vault-file-info";
+    const nameEl = document.createElement("span");
+    nameEl.className = "vault-file-name";
+    nameEl.textContent = t.name;
+    const metaEl = document.createElement("span");
+    metaEl.className = "vault-file-meta";
+    metaEl.textContent = `SQL: ${t.sqlName} · ${t.rows.length} rows × ${t.headers.length} cols`;
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn btn-sm btn-quiet";
+    rmBtn.textContent = "Remove";
+    rmBtn.addEventListener("click", () => {
+      state.rawTables.splice(idx, 1);
+      resetBenchOutputs({ clearSql: false });
+      refreshProfileAndInspector({ resetPayload: true });
+    });
+
+    row.appendChild(info);
+    row.appendChild(rmBtn);
+    el["table-list"].appendChild(row);
+  });
+  if (focusSelected && selectedRowEl) {
+    selectedRowEl.focus();
+  }
+}
+
+function renderVaultPreview() {
+  const tbl = state.parsedTables[state.selectedVaultIndex];
+  if (!tbl) {
+    el["vault-preview-meta"].textContent = "—";
+    el["vault-preview-wrap"].innerHTML =
+      '<div class="empty-well">Select a file above to inspect raw local rows.</div>';
+    return;
+  }
+  const previewRows = tbl.rows.slice(0, 8);
+  el["vault-preview-meta"].textContent =
+    `${tbl.name} · showing ${previewRows.length} of ${tbl.rows.length} real rows`;
+  el["vault-preview-wrap"].innerHTML = "";
+  el["vault-preview-wrap"].appendChild(buildDataTable(tbl.headers, previewRows));
+}
+
+function renderFrostedSilhouette(prof) {
+  const root = el["silhouette-canvas"];
+  root.innerHTML = "";
+
+  const env = prof.envelope;
+  const joinHints = Array.isArray(env.join_hints) ? env.join_hints : [];
+  if (joinHints.length > 0) {
+    const bar = document.createElement("div");
+    bar.className = "join-hints-bar";
+    const label = document.createElement("span");
+    label.textContent = "SCHEMA-ONLY JOIN HINTS:";
+    bar.appendChild(label);
+    for (const h of joinHints) {
+      const chip = document.createElement("span");
+      chip.className = "join-chip";
+      chip.textContent = `${h.left_table}.${h.left_column} ↔ ${h.right_table}.${h.right_column}`;
+      bar.appendChild(chip);
+    }
+    root.appendChild(bar);
+  }
+
+  const envelopes = Array.isArray(env.tables) ? env.tables : [env];
+  for (const tblEnv of envelopes) {
+    const box = document.createElement("div");
+    box.className = "silhouette-table";
+
+    const head = document.createElement("div");
+    head.className = "silhouette-table-head";
+    const title = document.createElement("strong");
+    title.textContent = tblEnv.table_name;
+    const stats = document.createElement("span");
+    stats.className = "mono-dim";
+    stats.textContent =
+      `rows: ${tblEnv.row_count_bucket} · k=${tblEnv.k_anonymity_threshold} · ${tblEnv.columns.length} cols`;
+    head.appendChild(title);
+    head.appendChild(stats);
+    box.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "col-grid";
+
+    const fmtBound = (v) =>
+      typeof v === "number" && Number.isFinite(v) ? v.toLocaleString() : "?";
+
+    for (const col of tblEnv.columns) {
+      const isRedacted =
+        col.inferred_type === "identifier_redacted" || col.inferred_type === "free_text";
+      const card = document.createElement("div");
+      card.className = `col-card${isRedacted ? " col-card-redacted" : ""}${col.header_warning ? " col-card-warn" : ""}`;
+
+      const ch = document.createElement("div");
+      ch.className = "col-card-head";
+      const cn = document.createElement("span");
+      cn.className = "col-name";
+      cn.textContent = col.name;
+      const ct = document.createElement("span");
+      ct.className = "col-type";
+      ct.textContent = col.inferred_type.replace(/_/g, " ");
+      ch.appendChild(cn);
+      ch.appendChild(ct);
+      card.appendChild(ch);
+
+      if (col.header_warning) {
+        const warnPill = document.createElement("span");
+        warnPill.className = "col-warn-pill";
+        warnPill.textContent = "SG-005 PII HEADER";
+        card.appendChild(warnPill);
+      }
+
+      const hasAllowedCats =
+        Array.isArray(col.allowed_categories) && col.allowed_categories.length > 0;
+      const isNumeric = col.inferred_type === "integer" || col.inferred_type === "float";
+
+      const det = document.createElement("div");
+      det.className = "col-detail";
+      if (col.inferred_type === "identifier_redacted") {
+        det.textContent = `0 raw cells emitted · ${col.distinct_ratio_pct}% unique`;
+      } else if (col.inferred_type === "free_text") {
+        det.textContent = `0 raw strings · approx len ≤ ${col.approx_max_len ?? "?"}`;
+      } else if (col.coarse_min !== undefined || col.coarse_max !== undefined) {
+        det.textContent = `coarse range: ${fmtBound(col.coarse_min)} .. ${fmtBound(col.coarse_max)}`;
+      } else if (isNumeric) {
+        det.textContent = `bounds suppressed (< k rows) · nulls: ${col.null_pct}%`;
+      } else if (col.inferred_type === "categorical") {
+        det.textContent = hasAllowedCats
+          ? "k-anonymous labels (rare values suppressed):"
+          : "all categories suppressed (< k occurrences)";
+      } else {
+        det.textContent = `nulls: ${col.null_pct}% · distinct: ${col.distinct_ratio_pct}%`;
+      }
+      card.appendChild(det);
+
+      if (hasAllowedCats) {
+        const pills = document.createElement("div");
+        pills.className = "cat-pills";
+        for (const cat of col.allowed_categories) {
+          const p = document.createElement("span");
+          p.className = "cat-pill";
+          p.textContent = cat;
+          pills.appendChild(p);
+        }
+        card.appendChild(pills);
+      }
+
+      grid.appendChild(card);
+    }
+    box.appendChild(grid);
+
+    if (Array.isArray(tblEnv.synthetic_rows) && tblEnv.synthetic_rows.length > 0) {
+      const synthDetails = document.createElement("details");
+      synthDetails.className = "synth-strip";
+      const sum = document.createElement("summary");
+      sum.textContent = `Synthetic placeholder rows sent to AI (${tblEnv.synthetic_rows.length} fake rows — 0 real cells)`;
+      synthDetails.appendChild(sum);
+
+      const headers = tblEnv.columns.map((c) => c.name);
+      const rows = tblEnv.synthetic_rows.map((r) => headers.map((h) => String(r[h] ?? "")));
+      const wrap = document.createElement("div");
+      wrap.style.marginTop = "8px";
+      wrap.style.overflowX = "auto";
+      wrap.appendChild(buildDataTable(headers, rows));
+      synthDetails.appendChild(wrap);
+      box.appendChild(synthDetails);
+    }
+
+    root.appendChild(box);
+  }
+}
+
+function buildDataTable(headers, rows) {
+  const table = document.createElement("table");
+  table.className = "data-table";
+  const thead = document.createElement("thead");
+  const trh = document.createElement("tr");
+  for (const h of headers) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    trh.appendChild(th);
+  }
+  thead.appendChild(trh);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    for (let i = 0; i < headers.length; i++) {
+      const td = document.createElement("td");
+      td.textContent = row[i] ?? "";
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+
 function renderLeakList(leaks) {
   el["leak-details"].innerHTML = "";
   const title = document.createElement("strong");
-  title.textContent = "Blocked leak matches:";
+  title.textContent = "Intercepted private token match(es):";
   const ul = document.createElement("ul");
   for (const leak of leaks.slice(0, 12)) {
     const li = document.createElement("li");
     li.textContent =
-      `Column "${leak.column_name}" (#${leak.column_index}) matched via ${leak.encoding} at byte ${leak.byte_offset} (${leak.token_len} bytes)`;
+      `Column "${leak.column_name}" (#${leak.column_index}) matched via ${leak.encoding} at byte ${leak.byte_offset} (${leak.token_len} B)`;
     ul.appendChild(li);
   }
   el["leak-details"].appendChild(title);
   el["leak-details"].appendChild(ul);
-}
-
-function renderEmptyState() {
-  el["table-list"].innerHTML =
-    '<p class="empty-note">No files loaded yet. Your private rows never leave this browser tab.</p>';
-  el["header-warning"].classList.add("hidden");
-  el["envelope-preview"].textContent =
-    'Load a CSV or click "Load 2-Table Synthetic Demo" to inspect the frosted schema envelope.';
-  el["outbound-payload"].value = "";
-  el["payload-bytes"].textContent = "0 bytes";
-  el["payload-sha"].textContent = "SHA-256: —";
-  el["airlock-meter"].className = "airlock-meter meter-idle";
-  el["meter-title"].textContent = "AIRLOCK STANDBY";
-  el["meter-detail"].textContent =
-    "Load local data to index private tokens and inspect outbound bytes in real time.";
-  el["leak-details"].classList.add("hidden");
-  el["token-status"].textContent = "0 private tokens indexed";
-  el["send-llm-btn"].disabled = true;
-}
-
-function renderTableList() {
-  el["table-list"].innerHTML = "";
-  for (let i = 0; i < state.parsedTables.length; i++) {
-    const t = state.parsedTables[i];
-    const card = document.createElement("div");
-    card.className = "table-card";
-
-    const info = document.createElement("div");
-    const nameEl = document.createElement("strong");
-    nameEl.textContent = t.name;
-    const sqlBadge = document.createElement("span");
-    sqlBadge.className = "table-card-meta";
-    sqlBadge.innerHTML = ` · SQL: <code>${escapeHtml(t.sqlName)}</code> · ${t.rows.length} rows × ${t.headers.length} cols`;
-    info.appendChild(nameEl);
-    info.appendChild(sqlBadge);
-
-    const rmBtn = document.createElement("button");
-    rmBtn.type = "button";
-    rmBtn.className = "btn btn-sm btn-ghost";
-    rmBtn.textContent = "Remove";
-    rmBtn.addEventListener("click", () => {
-      state.rawTables.splice(i, 1);
-      refreshProfileAndInspector({ resetPayload: true });
-    });
-
-    card.appendChild(info);
-    card.appendChild(rmBtn);
-    el["table-list"].appendChild(card);
-  }
 }
 
 function appendEgressRecord(record) {
@@ -349,12 +714,52 @@ function appendEgressRecord(record) {
   if (record.verdict === "allow" && record.purpose !== "dry_run_inspection") {
     state.totalOutboundBytes += record.bytes;
   }
-  el["egress-status"].textContent =
-    `${state.totalOutboundBytes} outbound bytes (${state.egressLog.length} log entries)`;
-  el["egress-log-box"].textContent = state.egressLog
-    .map((r) => JSON.stringify(r))
-    .join("\n");
+  el["egress-status"].innerHTML = `<strong>${state.totalOutboundBytes.toLocaleString()} B</strong> transmitted`;
+  el["ledger-count"].textContent = String(state.egressLog.length);
+  el["download-egress-btn"].disabled = state.egressLog.length === 0;
+  renderLedgerEntries();
 }
+
+function renderLedgerEntries() {
+  const container = el["egress-log-list"];
+  container.innerHTML = "";
+  if (state.egressLog.length === 0) {
+    container.innerHTML = '<div class="empty-well">No Airlock inspections logged yet.</div>';
+    return;
+  }
+  for (const rec of [...state.egressLog].reverse()) {
+    const card = document.createElement("div");
+    card.className = "ledger-card";
+
+    const top = document.createElement("div");
+    top.className = "ledger-card-top";
+    const left = document.createElement("strong");
+    left.textContent = `#${rec.seq} · ${rec.purpose} · ${rec.provider}`;
+    const stamp = document.createElement("span");
+    if (rec.verdict === "block") {
+      stamp.className = "stamp stamp-block";
+      stamp.textContent = `BLOCK (${rec.blocked_matches || 0})`;
+    } else if (rec.purpose === "dry_run_inspection") {
+      stamp.className = "stamp stamp-dry";
+      stamp.textContent = "DRY-RUN";
+    } else {
+      stamp.className = "stamp stamp-allow";
+      stamp.textContent = "ALLOW";
+    }
+    top.appendChild(left);
+    top.appendChild(stamp);
+
+    const meta = document.createElement("div");
+    meta.className = "mono-dim";
+    meta.textContent = `${rec.bytes} B · SHA-256 ${(rec.sha256 || "").slice(0, 20)}… · ${rec.timestamp_utc}`;
+
+    card.appendChild(top);
+    card.appendChild(meta);
+    container.appendChild(card);
+  }
+}
+
+/* ---------------- BYOK CLOUD LLM (AIRLOCK-GATED) ---------------- */
 
 function buildProviderRequest(provider, model, systemPrompt, userPrompt) {
   if (provider === "anthropic") {
@@ -407,7 +812,7 @@ function extractProviderText(provider, json) {
 
 async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
   const provider = el["llm-provider"].value;
-  const model = el["llm-model"].value.trim() || PROVIDER_DEFAULTS[provider].model;
+  const model = el["llm-model"].value.trim() || PROVIDER_DEFAULTS[provider]?.model || "";
   const endpoint = el["llm-endpoint"].value.trim();
   const apiKey = el["llm-apikey"].value.trim();
 
@@ -415,13 +820,12 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
     throw new Error("Please specify an LLM endpoint URL.");
   }
   if (!apiKey && provider !== "custom") {
-    throw new Error("Enter a BYOK API key (kept in RAM only) or use the Offline SQL runner directly.");
+    throw new Error("Enter a BYOK API key (RAM only) or run SQL offline in 02 Offline Bench.");
   }
 
   const bodyObj = buildProviderRequest(provider, model, systemPrompt, userPrompt);
   const serializedBody = JSON.stringify(bodyObj);
 
-  // Structural invariant: inspect the EXACT serialized HTTP JSON body with Rust WASM BEFORE fetch()!
   const opts = getProfileOptions();
   const inspection = state.wasm.inspectOutbound(state.rawTables, serializedBody, {
     k: opts.k,
@@ -435,12 +839,11 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
     appendEgressRecord(inspection.record);
     inspectCurrentPayload();
     throw new Error(
-      `AIRLOCK BLOCKED outbound ${purpose} request (${inspection.leaks.length} private token leak(s) caught before fetch).`,
+      `AIRLOCK SEALED outbound ${purpose} (${inspection.leaks.length} private leak(s) caught before fetch).`,
     );
   }
 
   const headers = { "Content-Type": "application/json" };
-  let url = endpoint;
   if (provider === "anthropic") {
     headers["x-api-key"] = apiKey;
     headers["anthropic-version"] = "2023-06-01";
@@ -453,7 +856,7 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
 
   appendEgressRecord(inspection.record);
 
-  const resp = await fetch(url, {
+  const resp = await fetch(endpoint, {
     method: "POST",
     headers,
     body: serializedBody,
@@ -463,17 +866,25 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
     const safeErr = apiKey ? text.split(apiKey).join("<REDACTED_API_KEY>") : text;
     throw new Error(`LLM HTTP ${resp.status}: ${safeErr.slice(0, 300)}`);
   }
-  const parsed = JSON.parse(text);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const safeBody = apiKey ? text.split(apiKey).join("<REDACTED_API_KEY>") : text;
+    throw new Error(`LLM returned non-JSON HTTP ${resp.status}: ${safeBody.slice(0, 200)}`);
+  }
   const extracted = extractProviderText(provider, parsed).trim();
   if (!extracted) {
-    throw new Error(`LLM provider "${provider}" returned no text content in its response.`);
+    throw new Error(`LLM provider "${provider}" returned no text content.`);
   }
   return extracted;
 }
 
+/* ---------------- OFFLINE SQL BENCH & SVG CHART ---------------- */
+
 async function runOfflineSql() {
   if (state.parsedTables.length === 0) {
-    el["result-meta"].textContent = "Load at least one CSV/TSV file first.";
+    el["result-meta"].textContent = "Load at least one CSV/TSV file into the Private Vault first.";
     return;
   }
   const sql = el["sql-editor"].value.trim();
@@ -482,116 +893,185 @@ async function runOfflineSql() {
     return;
   }
 
+  const runEpoch = ++state.sqlRunEpoch;
   el["sql-error-box"].classList.add("hidden");
-  el["result-meta"].textContent = "Executing offline in locked Web Worker…";
+  el["result-meta"].textContent = "Executing strictly offline…";
 
   try {
     const res = await callWorker("execute_sql", {
       sql,
       tables: state.parsedTables,
     });
-    state.lastQueryResult = res;
+    if (runEpoch !== state.sqlRunEpoch || state.rawTables.length === 0) {
+      return;
+    }
+    state.lastQueryResult = { ...res, executedSql: sql };
     state.lastScrubbedError = null;
+    state.selectedChartMetricIdx = null;
     el["result-meta"].textContent =
-      `${res.rowCount} row(s) × ${res.headers.length} col(s) in ${res.elapsedMs} ms · ${res.lockedApiCount} network APIs blocked`;
-    renderResultTable(res.headers, res.rows);
+      `${res.rowCount} row(s) × ${res.headers.length} col(s) · ${res.elapsedMs} ms · ${res.lockedApiCount} net APIs blocked`;
+    el["bench-tab-sub"].textContent = `${res.rowCount} row(s) ready`;
+    el["result-table-wrap"].innerHTML = "";
+    el["result-table-wrap"].appendChild(buildDataTable(res.headers, res.rows.slice(0, 200)));
     renderSvgChart(res.headers, res.rows);
     el["export-csv-btn"].disabled = false;
     el["export-html-btn"].disabled = false;
     el["export-spindle-btn"].disabled = false;
   } catch (err) {
+    if (runEpoch !== state.sqlRunEpoch || state.rawTables.length === 0) {
+      return;
+    }
     const rawErr = err && err.message ? err.message : String(err);
     const opts = getProfileOptions();
     const scrubbed = state.wasm.scrubTraceback(state.rawTables, rawErr, {
       k: opts.k,
       strict: opts.strict,
     });
+    state.lastQueryResult = null;
     state.lastScrubbedError = scrubbed;
+    el["export-csv-btn"].disabled = true;
+    el["export-html-btn"].disabled = true;
+    el["export-spindle-btn"].disabled = true;
     el["scrubbed-error-text"].textContent =
-      `${scrubbed.scrubbed}\n\n[Airlock verification: ${scrubbed.verdict.toUpperCase()} (${scrubbed.leaks.length} leaks remaining)]`;
+      `${scrubbed.scrubbed}\n\n[WASM Airlock check: ${scrubbed.verdict.toUpperCase()} (${scrubbed.leaks.length} leaks remaining)]`;
     el["repair-counter"].textContent = `${state.repairTurnsUsed}/${state.maxRepairs}`;
     el["repair-llm-btn"].disabled =
       state.repairTurnsUsed >= state.maxRepairs || scrubbed.verdict !== "allow";
     el["sql-error-box"].classList.remove("hidden");
-    el["result-meta"].textContent = "Query failed offline (traceback scrubbed by WASM Airlock)";
+    el["result-meta"].textContent = "Query failed offline (traceback scrubbed by WASM)";
+    el["bench-tab-sub"].textContent = "Error scrubbed";
   }
 }
 
-function renderResultTable(headers, rows) {
-  el["result-table-wrap"].innerHTML = "";
-  const table = document.createElement("table");
-  table.className = "result-table";
-
-  const thead = document.createElement("thead");
-  const trHead = document.createElement("tr");
-  for (const h of headers) {
-    const th = document.createElement("th");
-    th.textContent = h;
-    trHead.appendChild(th);
-  }
-  thead.appendChild(trHead);
-  table.appendChild(thead);
-
-  const tbody = document.createElement("tbody");
-  for (const row of rows.slice(0, 200)) {
-    const tr = document.createElement("tr");
-    for (let i = 0; i < headers.length; i++) {
-      const td = document.createElement("td");
-      td.textContent = row[i] ?? "";
-      tr.appendChild(td);
+function pickDefaultMetricColumn(headers, rows, numericCols) {
+  if (numericCols.length === 1) return numericCols[0];
+  const preferred = numericCols.find((c) =>
+    /(total|revenue|amount|sum|salary|sales|profit|price|cost|spend|balance|value)/i.test(
+      headers[c] || "",
+    ),
+  );
+  if (preferred !== undefined) return preferred;
+  let bestCol = numericCols[0];
+  let bestMag = -1;
+  for (const c of numericCols) {
+    let mag = 0;
+    for (const r of rows.slice(0, 12)) {
+      const v = Math.abs(Number(String(r[c] ?? "").trim()));
+      if (Number.isFinite(v) && v > mag) mag = v;
     }
-    tbody.appendChild(tr);
+    if (mag > bestMag) {
+      bestMag = mag;
+      bestCol = c;
+    }
   }
-  table.appendChild(tbody);
-  el["result-table-wrap"].appendChild(table);
+  return bestCol;
+}
+
+function isChartableNumericCell(cell) {
+  if (cell === "") return false;
+  // Leading-zero codes (ZIP codes, padded IDs) and 16+ digit integer IDs are categorical codes, not metrics.
+  if (/^[+-]?0\d+$/.test(cell)) return false;
+  if (/^[+-]?\d{16,}$/.test(cell)) return false;
+  return Number.isFinite(Number(cell));
 }
 
 function renderSvgChart(headers, rows) {
   const container = el["chart-container"];
   container.innerHTML = "";
   if (rows.length === 0 || headers.length === 0) {
-    container.innerHTML = '<p class="empty-note">Query returned 0 rows.</p>';
+    container.innerHTML = '<div class="empty-well">Query returned 0 rows.</div>';
     return;
   }
 
-  let metricIdx = -1;
+  const numericCols = [];
   for (let c = 0; c < headers.length; c++) {
     let valid = 0;
+    let nonEmpty = 0;
     for (const r of rows) {
-      if (r[c] !== "" && Number.isFinite(Number(r[c]))) valid++;
+      const cell = String(r[c] ?? "").trim();
+      if (cell === "") continue;
+      nonEmpty++;
+      if (isChartableNumericCell(cell)) valid++;
     }
-    if (valid > 0 && valid >= Math.ceil(rows.length * 0.7)) {
-      metricIdx = c;
-      break;
+    if (nonEmpty > 0 && valid >= Math.ceil(nonEmpty * 0.7)) {
+      numericCols.push(c);
     }
   }
-  if (metricIdx === -1) {
-    container.innerHTML = '<p class="empty-note">No numeric metric column to chart.</p>';
+  if (numericCols.length === 0) {
+    container.innerHTML = '<div class="empty-well">No numeric metric column to chart.</div>';
     return;
   }
-  const labelIdx = metricIdx === 0 && headers.length > 1 ? 1 : 0;
+
+  const metricIdx = numericCols.includes(state.selectedChartMetricIdx)
+    ? state.selectedChartMetricIdx
+    : pickDefaultMetricColumn(headers, rows, numericCols);
+  state.selectedChartMetricIdx = metricIdx;
+
+  let labelIdx = headers.findIndex((_, c) => !numericCols.includes(c));
+  if (labelIdx === -1) {
+    labelIdx = metricIdx === 0 && headers.length > 1 ? 1 : 0;
+  }
 
   const points = rows
     .slice(0, 12)
-    .map((r) => ({
-      label: String(r[labelIdx] ?? "(blank)"),
-      val: Number(r[metricIdx]),
-    }))
+    .map((r) => {
+      const rawVal = String(r[metricIdx] ?? "").trim();
+      const rawLabel = String(r[labelIdx] ?? "").trim();
+      return {
+        label: rawLabel || "(blank)",
+        val: rawVal === "" ? Number.NaN : Number(rawVal),
+      };
+    })
     .filter((p) => Number.isFinite(p.val));
 
   if (points.length === 0) {
-    container.innerHTML = '<p class="empty-note">No numeric values available.</p>';
+    container.innerHTML = '<div class="empty-well">No numeric values available.</div>';
     return;
   }
 
+  const toolbar = document.createElement("div");
+  toolbar.className = "chart-toolbar";
+  const capEl = document.createElement("span");
+  capEl.className = "chart-caption";
+  capEl.textContent = `${headers[metricIdx]} by ${headers[labelIdx]}`;
+  toolbar.appendChild(capEl);
+
+  if (numericCols.length > 1) {
+    const pillGroup = document.createElement("div");
+    pillGroup.className = "chart-metric-pills";
+    pillGroup.setAttribute("role", "group");
+    pillGroup.setAttribute("aria-label", "Chart metric");
+    for (const colIdx of numericCols) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chart-metric-btn${colIdx === metricIdx ? " active" : ""}`;
+      btn.setAttribute("aria-pressed", String(colIdx === metricIdx));
+      btn.textContent = headers[colIdx];
+      btn.addEventListener("click", () => {
+        state.selectedChartMetricIdx = colIdx;
+        renderSvgChart(headers, rows);
+      });
+      pillGroup.appendChild(btn);
+    }
+    toolbar.appendChild(pillGroup);
+  }
+  container.appendChild(toolbar);
+
+  const cs = getComputedStyle(document.documentElement);
+  const labelColor = cs.getPropertyValue("--chart-label").trim() || "#3d3c37";
+  const valueColor = cs.getPropertyValue("--chart-value").trim() || "#161614";
+  const barPosColor = cs.getPropertyValue("--chart-bar").trim() || "#161614";
+  const barNegColor = cs.getPropertyValue("--chart-bar-neg").trim() || "#c4232d";
+  const gridColor = cs.getPropertyValue("--chart-grid").trim() || "#dfe4ea";
+
   const maxAbs = Math.max(...points.map((p) => Math.abs(p.val)), 1e-9);
-  const w = 520;
-  const barH = 22;
-  const gap = 8;
-  const labelW = 140;
-  const valW = 80;
-  const plotW = w - labelW - valW - 12;
-  const h = points.length * (barH + gap) + 26;
+  const w = 660;
+  const barH = 26;
+  const gap = 10;
+  const labelW = 158;
+  const valW = 124;
+  const plotW = w - labelW - valW - 14;
+  const h = points.length * (barH + gap) + 12;
 
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -599,46 +1079,50 @@ function renderSvgChart(headers, rows) {
   svg.setAttribute("width", "100%");
   svg.setAttribute("height", String(h));
 
-  const caption = document.createElementNS(ns, "text");
-  caption.setAttribute("x", "0");
-  caption.setAttribute("y", "13");
-  caption.setAttribute("fill", "#8b9bb0");
-  caption.setAttribute("font-size", "11");
-  caption.textContent = `${headers[metricIdx]} by ${headers[labelIdx]}`;
-  svg.appendChild(caption);
+  const axis = document.createElementNS(ns, "line");
+  axis.setAttribute("x1", String(labelW));
+  axis.setAttribute("y1", "4");
+  axis.setAttribute("x2", String(labelW));
+  axis.setAttribute("y2", String(h - 4));
+  axis.setAttribute("stroke", gridColor);
+  svg.appendChild(axis);
 
   points.forEach((pt, idx) => {
-    const y = 22 + idx * (barH + gap);
+    const y = 6 + idx * (barH + gap);
+
     const lbl = document.createElementNS(ns, "text");
-    lbl.setAttribute("x", String(labelW - 8));
-    lbl.setAttribute("y", String(y + 15));
+    lbl.setAttribute("x", String(labelW - 10));
+    lbl.setAttribute("y", String(y + 17));
     lbl.setAttribute("text-anchor", "end");
-    lbl.setAttribute("fill", "#c9d4e3");
-    lbl.setAttribute("font-size", "11");
-    lbl.textContent = pt.label.length > 18 ? `${pt.label.slice(0, 17)}…` : pt.label;
+    lbl.setAttribute("fill", labelColor);
+    lbl.setAttribute("font-size", "12");
+    lbl.textContent = pt.label.length > 20 ? `${pt.label.slice(0, 19)}…` : pt.label;
     svg.appendChild(lbl);
 
-    const bw = Math.max(3, (Math.abs(pt.val) / maxAbs) * plotW);
+    const bw = Math.max(4, (Math.abs(pt.val) / maxAbs) * plotW);
     const rect = document.createElementNS(ns, "rect");
-    rect.setAttribute("x", String(labelW));
-    rect.setAttribute("y", String(y + 2));
+    rect.setAttribute("x", String(labelW + 1));
+    rect.setAttribute("y", String(y + 3));
     rect.setAttribute("width", String(bw));
-    rect.setAttribute("height", String(barH - 4));
-    rect.setAttribute("rx", "4");
-    rect.setAttribute("fill", pt.val >= 0 ? "#58a6ff" : "#f85149");
+    rect.setAttribute("height", String(barH - 6));
+    rect.setAttribute("rx", "2");
+    rect.setAttribute("fill", pt.val >= 0 ? barPosColor : barNegColor);
     svg.appendChild(rect);
 
     const valTxt = document.createElementNS(ns, "text");
-    valTxt.setAttribute("x", String(labelW + bw + 6));
-    valTxt.setAttribute("y", String(y + 15));
-    valTxt.setAttribute("fill", "#e6edf3");
-    valTxt.setAttribute("font-size", "11");
+    valTxt.setAttribute("x", String(labelW + bw + 8));
+    valTxt.setAttribute("y", String(y + 17));
+    valTxt.setAttribute("fill", valueColor);
+    valTxt.setAttribute("font-size", "11.5");
+    valTxt.setAttribute("font-family", "ui-monospace, Menlo, monospace");
     valTxt.textContent = pt.val.toLocaleString(undefined, { maximumFractionDigits: 2 });
     svg.appendChild(valTxt);
   });
 
   container.appendChild(svg);
 }
+
+/* ---------------- EXPORTS & FILES ---------------- */
 
 function buildPrivacyReceipt() {
   let allowed = 0;
@@ -678,6 +1162,7 @@ async function addFiles(fileList) {
   if (!state.wasm && state.wasmReadyPromise) {
     await state.wasmReadyPromise;
   }
+  if (!state.wasm) return;
   const prevTables = state.rawTables.slice();
   try {
     for (const file of fileList) {
@@ -693,6 +1178,7 @@ async function addFiles(fileList) {
     }
     state.repairTurnsUsed = 0;
     refreshProfileAndInspector({ resetPayload: true });
+    resetBenchOutputs({ clearSql: false });
   } catch (err) {
     state.rawTables = prevTables;
     el["header-warning"].textContent =
@@ -701,15 +1187,81 @@ async function addFiles(fileList) {
   }
 }
 
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+function findPrivateProbeCell(opts) {
+  const minLen = opts.strict ? 3 : 4;
+  const highPriority = [];
+  const otherCandidates = [];
+  const seen = new Set();
+  const profiles = state.profileResult?.profiles || [];
+
+  state.parsedTables.forEach((tbl, tIdx) => {
+    const colProfiles = profiles[tIdx]?.columns || [];
+    for (const row of tbl.rows.slice(0, 25)) {
+      row.forEach((rawCell, cIdx) => {
+        const cell = String(rawCell ?? "").trim();
+        if (cell.length < minLen || seen.has(cell)) return;
+        seen.add(cell);
+        const colType = colProfiles[cIdx]?.inferred_type;
+        if (colType === "identifier_redacted" || colType === "free_text") {
+          highPriority.push(cell);
+        } else {
+          otherCandidates.push(cell);
+        }
+      });
+    }
+  });
+
+  const candidates = [...highPriority, ...otherCandidates].slice(0, 200);
+  if (candidates.length === 0) return null;
+
+  const blocks = (slice) =>
+    state.wasm.inspectOutbound(state.rawTables, slice.join("\n"), {
+      k: opts.k,
+      strict: opts.strict,
+    }).verdict === "block";
+
+  // Fast path: 1 WASM call on the highest-priority redacted cell.
+  if (blocks([candidates[0]])) return candidates[0];
+  if (candidates.length === 1) return null;
+
+  // Batch check remaining candidates in 1 call; binary search to pinpoint one cell in O(log N).
+  let lo = 1;
+  let hi = candidates.length;
+  if (!blocks(candidates.slice(lo, hi))) return null;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (blocks(candidates.slice(lo, mid))) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return blocks([candidates[lo]]) ? candidates[lo] : null;
 }
 
+/* ---------------- EVENTS ---------------- */
+
 function bindEvents() {
+  el["theme-toggle-btn"].addEventListener("click", () => {
+    applyTheme(state.theme === "light" ? "dark" : "light");
+  });
+
+  el["tab-airlock"].addEventListener("click", () => setActiveStage("airlock"));
+  el["tab-bench"].addEventListener("click", () => setActiveStage("bench"));
+
+  el["subtab-silhouette"].addEventListener("click", () => setActiveSubtab("silhouette"));
+  el["subtab-wire"].addEventListener("click", () => setActiveSubtab("wire"));
+  el["subtab-envelope"].addEventListener("click", () => setActiveSubtab("envelope"));
+
+  el["ledger-open-btn"].addEventListener("click", () => toggleLedgerDrawer(true));
+  el["ledger-close-btn"].addEventListener("click", () => toggleLedgerDrawer(false));
+  el["ledger-backdrop"].addEventListener("click", () => toggleLedgerDrawer(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.ledgerOpen) {
+      toggleLedgerDrawer(false);
+    }
+  });
+
   el["browse-btn"].addEventListener("click", () => el["file-input"].click());
   el["file-input"].addEventListener("change", (e) => {
     if (e.target.files?.length) {
@@ -719,12 +1271,6 @@ function bindEvents() {
   });
 
   const dz = el["dropzone"];
-  dz.addEventListener("keydown", (e) => {
-    if (e.target === dz && (e.key === "Enter" || e.key === " ")) {
-      e.preventDefault();
-      el["file-input"].click();
-    }
-  });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
     dz.classList.add("dragover");
@@ -744,44 +1290,39 @@ function bindEvents() {
     }
     if (!state.wasm) return;
     state.rawTables = SYNTHETIC_DEMO_TABLES.map((t) => ({ ...t }));
+    state.selectedVaultIndex = 0;
     state.repairTurnsUsed = 0;
+    el["question-input"].value = DEFAULT_DEMO_QUESTION;
     el["sql-editor"].value = DEFAULT_DEMO_SQL;
+    el["llm-status"].textContent = "";
     refreshProfileAndInspector({ resetPayload: true });
-    runOfflineSql();
+    await runOfflineSql();
   });
 
   el["clear-btn"].addEventListener("click", () => {
     state.rawTables = [];
-    state.lastQueryResult = null;
-    state.lastScrubbedError = null;
-    state.repairTurnsUsed = 0;
-    el["sql-editor"].value = "";
-    el["sql-error-box"].classList.add("hidden");
     el["llm-status"].textContent = "";
-    el["worker-probe-msg"].textContent = "";
-    el["result-meta"].textContent = "Not executed yet";
-    el["chart-container"].innerHTML =
-      '<p class="empty-note">Run a query offline to visualize numeric results locally.</p>';
-    el["result-table-wrap"].innerHTML = "";
-    el["export-csv-btn"].disabled = true;
-    el["export-html-btn"].disabled = true;
-    el["export-spindle-btn"].disabled = true;
+    el["worker-probe-msg"].textContent =
+      "Executes strictly read-only SQL against real local tables in browser RAM.";
     refreshProfileAndInspector({ resetPayload: true });
   });
 
   for (const id of ["opt-k", "opt-rows", "opt-seed", "opt-strict"]) {
-    el[id].addEventListener("change", () => refreshProfileAndInspector({ resetPayload: true }));
+    el[id].addEventListener("change", () => {
+      getProfileOptions({ syncInputs: true });
+      refreshProfileAndInspector({ resetPayload: true });
+    });
   }
 
   el["question-input"].addEventListener("input", () => {
     if (state.profileResult) {
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
       el["outbound-payload"].value = built.combined;
-      inspectCurrentPayload();
+      scheduleInspectCurrentPayload();
     }
   });
 
-  el["outbound-payload"].addEventListener("input", () => inspectCurrentPayload());
+  el["outbound-payload"].addEventListener("input", () => scheduleInspectCurrentPayload());
 
   el["reset-payload-btn"].addEventListener("click", () => {
     if (state.profileResult) {
@@ -794,42 +1335,39 @@ function bindEvents() {
   el["inject-leak-btn"].addEventListener("click", () => {
     if (!state.wasm || state.parsedTables.length === 0) return;
     const opts = getProfileOptions();
-    let privateCell = null;
-    outer: for (const tbl of state.parsedTables) {
-      for (const row of tbl.rows.slice(0, 25)) {
-        for (const cell of row) {
-          if (!cell || cell.trim().length < (opts.strict ? 3 : 4)) continue;
-          const probe = state.wasm.inspectOutbound(state.rawTables, cell, {
-            k: opts.k,
-            strict: opts.strict,
-          });
-          if (probe.verdict === "block") {
-            privateCell = cell;
-            break outer;
-          }
-        }
-      }
-    }
+    const privateCell = findPrivateProbeCell(opts);
     if (!privateCell) {
-      el["llm-status"].textContent =
-        "No non-k-anonymous private cell found to inject in the first 25 rows.";
+      el["meter-detail"].textContent =
+        "No non-k-anonymous private cell found to inject in the first 25 rows (try increasing k or enabling Strict 3-char mode).";
       return;
     }
-    el["outbound-payload"].value += `\n\n// Simulated leak probe: ${privateCell}`;
+    setActiveSubtab("wire");
+    const ta = el["outbound-payload"];
+    const suffix = `\n\n// Simulated leak probe: ${privateCell}`;
+    const selStart = ta.value.length + 2;
+    ta.value += suffix;
     inspectCurrentPayload();
+    ta.focus();
+    ta.setSelectionRange(selStart, ta.value.length);
+    ta.scrollTop = ta.scrollHeight;
   });
 
   el["copy-envelope-btn"].addEventListener("click", async () => {
     if (!state.profileResult) return;
+    if (state.copyResetTimer) {
+      clearTimeout(state.copyResetTimer);
+      state.copyResetTimer = null;
+    }
     try {
       await navigator.clipboard.writeText(state.profileResult.envelope_json);
-      el["copy-envelope-btn"].textContent = "Copied!";
-      setTimeout(() => {
-        el["copy-envelope-btn"].textContent = "Copy JSON";
-      }, 1200);
+      el["copy-envelope-btn"].textContent = "Copied";
     } catch {
-      // Clipboard API unavailable in insecure context.
+      el["copy-envelope-btn"].textContent = "Copy unavailable";
     }
+    state.copyResetTimer = setTimeout(() => {
+      el["copy-envelope-btn"].textContent = "Copy Envelope";
+      state.copyResetTimer = null;
+    }, 1400);
   });
 
   el["llm-provider"].addEventListener("change", () => {
@@ -869,28 +1407,30 @@ function bindEvents() {
     });
     appendEgressRecord(insp.record);
     inspectCurrentPayload();
-    el["llm-status"].textContent =
-      `Logged dry-run inspection (${insp.bytes} bytes, verdict: ${insp.verdict.toUpperCase()}, 0 network bytes sent).`;
+    toggleLedgerDrawer(true);
   });
 
   el["send-llm-btn"].addEventListener("click", async () => {
     if (!state.profileResult || state.llmInFlight) return;
     state.llmInFlight = true;
     el["send-llm-btn"].disabled = true;
-    el["llm-status"].textContent = "Verifying payload through Rust WASM Airlock…";
+    el["llm-status"].textContent = "Scanning serialized JSON via Rust WASM…";
     try {
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
-      // If user customized the payload box, pass it as user prompt so the exact inspected bytes are sent.
       const customText = el["outbound-payload"].value;
+      const sysPrefix = `${built.systemPrompt}\n\n`;
+      const userWire = customText.startsWith(sysPrefix)
+        ? customText.slice(sysPrefix.length)
+        : customText;
       const assistantText = await sendAirlockedLlmRequest(
         "schema_prompt",
         built.systemPrompt,
-        customText === built.combined ? built.userPrompt : customText,
+        userWire,
       );
-      const sql = extractSqlCode(assistantText);
-      el["sql-editor"].value = sql;
+      el["sql-editor"].value = extractSqlCode(assistantText);
       state.repairTurnsUsed = 0;
-      el["llm-status"].textContent = "Received blindfolded SQL script. Executing locally offline…";
+      el["llm-status"].textContent = "Received blindfolded SQL. Executing offline…";
+      setActiveStage("bench");
       await runOfflineSql();
     } catch (err) {
       el["llm-status"].textContent = err && err.message ? err.message : String(err);
@@ -906,13 +1446,12 @@ function bindEvents() {
     const nextAttempt = state.repairTurnsUsed + 1;
     state.llmInFlight = true;
     el["repair-llm-btn"].disabled = true;
-    el["llm-status"].textContent =
-      `Sending WASM-scrubbed error for bounded repair turn ${nextAttempt}/${state.maxRepairs}…`;
+    el["result-meta"].textContent = `Sending WASM-scrubbed repair (${nextAttempt}/${state.maxRepairs})…`;
     try {
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
       const repairPrompt = [
-        `Repair attempt ${nextAttempt} for task:\n${el["question-input"].value}`,
-        `\nPrevious SQL:\n\`\`\`sql\n${el["sql-editor"].value}\n\`\`\``,
+        built.userPrompt,
+        `\nRepair attempt ${nextAttempt} — Previous SQL:\n\`\`\`sql\n${el["sql-editor"].value}\n\`\`\``,
         `\nAirlock-scrubbed error:\n\`\`\`\n${state.lastScrubbedError.scrubbed}\n\`\`\``,
         "\nReturn a single fixed read-only SELECT query inside ```sql ... ```.",
       ].join("\n");
@@ -924,12 +1463,12 @@ function bindEvents() {
       state.repairTurnsUsed = nextAttempt;
       el["repair-counter"].textContent = `${state.repairTurnsUsed}/${state.maxRepairs}`;
       el["sql-editor"].value = extractSqlCode(assistantText);
-      el["llm-status"].textContent = "Received repaired SQL. Re-executing offline…";
       await runOfflineSql();
     } catch (err) {
-      el["llm-status"].textContent = err && err.message ? err.message : String(err);
+      el["result-meta"].textContent = err && err.message ? err.message : String(err);
     } finally {
       state.llmInFlight = false;
+      inspectCurrentPayload();
       el["repair-llm-btn"].disabled =
         state.repairTurnsUsed >= state.maxRepairs ||
         !state.lastScrubbedError ||
@@ -946,12 +1485,23 @@ function bindEvents() {
   });
 
   el["run-sql-btn"].addEventListener("click", () => runOfflineSql());
+  el["sql-editor"].addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      runOfflineSql();
+    }
+  });
 
   el["probe-worker-btn"].addEventListener("click", async () => {
-    const probe = await callWorker("probe_network_lockdown");
-    el["worker-probe-msg"].textContent = probe.blocked
-      ? `Verified offline lockdown (${probe.lockedApis.length} APIs blocked): ${probe.message}`
-      : probe.message;
+    try {
+      const probe = await callWorker("probe_network_lockdown");
+      el["worker-probe-msg"].textContent = probe.blocked
+        ? `Verified offline lockdown (${probe.lockedApis.length} APIs frozen): ${probe.message}`
+        : probe.message;
+    } catch (err) {
+      el["worker-probe-msg"].textContent =
+        err && err.message ? err.message : String(err);
+    }
   });
 
   el["export-csv-btn"].addEventListener("click", () => {
@@ -966,7 +1516,7 @@ function bindEvents() {
     if (!state.wasm || !state.lastQueryResult) return;
     try {
       const { html } = state.wasm.renderReport(state.lastQueryResult.csv, {
-        title: "Smokeglass Offline Dashboard",
+        title: "Smokeglass Offline Report",
         subtitle: `Prompt: ${el["question-input"].value.trim()}`,
         privacyReceipt: buildPrivacyReceipt(),
       });
@@ -984,7 +1534,7 @@ function bindEvents() {
     if (!state.wasm || !state.profileResult || !state.lastQueryResult) return;
     try {
       const { html } = state.wasm.renderReport(state.lastQueryResult.csv, {
-        title: "Smokeglass Offline Dashboard",
+        title: "Smokeglass Offline Report",
         subtitle: `Prompt: ${el["question-input"].value.trim()}`,
         privacyReceipt: buildPrivacyReceipt(),
       });
@@ -1001,7 +1551,7 @@ function bindEvents() {
         prompt: el["question-input"].value.trim(),
         envelopeJson: state.profileResult.envelope_json,
         scriptName: "analysis.sql",
-        scriptSource: el["sql-editor"].value,
+        scriptSource: state.lastQueryResult.executedSql || el["sql-editor"].value,
         egressLogNdjson: egressNdjson,
         tableSummaries,
         outputs: [
@@ -1026,19 +1576,21 @@ function bindEvents() {
 
 async function boot() {
   initDomRefs();
+  applyTheme("light");
   initWorker();
   bindEvents();
 
   state.wasmReadyPromise = loadSmokeglassWasm()
     .then((wasm) => {
       state.wasm = wasm;
-      el["wasm-status"].textContent = "Rust WASM Ready";
-      el["wasm-status"].className = "pill pill-ok";
+      el["wasm-status"].textContent = "RUST WASM READY";
+      el["wasm-status"].className = "telemetry-chip chip-ok";
       return wasm;
     })
     .catch((err) => {
-      el["wasm-status"].textContent = `WASM Load Failed: ${err.message}`;
-      el["wasm-status"].className = "pill pill-danger";
+      el["wasm-status"].textContent = "WASM FAILED";
+      el["wasm-status"].className = "telemetry-chip chip-danger";
+      el["meter-detail"].textContent = `Failed to load smokeglass.wasm: ${err.message}`;
       return null;
     });
 

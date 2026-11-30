@@ -352,50 +352,73 @@ function buildNullJoinedRow(sources) {
 }
 
 function normalizeJoinKey(v) {
-  return typeof v === "number" ? `n:${v}` : `s:${String(v)}`;
+  return String(v);
 }
 
 function extractEquiJoinKeys(expr, rightAlias) {
   if (!expr || expr.type !== "binary" || expr.op !== "=") return null;
   const leftRefsRight = referencesTable(expr.left, rightAlias);
   const rightRefsRight = referencesTable(expr.right, rightAlias);
-  if (!leftRefsRight && rightRefsRight) {
+  if (!leftRefsRight && rightRefsRight && referencesOnlyTable(expr.right, rightAlias)) {
     return { leftExpr: expr.left, rightExpr: expr.right };
   }
-  if (leftRefsRight && !rightRefsRight) {
+  if (leftRefsRight && !rightRefsRight && referencesOnlyTable(expr.left, rightAlias)) {
     return { leftExpr: expr.right, rightExpr: expr.left };
   }
   return null;
 }
 
-function referencesTable(expr, alias) {
-  if (!expr) return false;
+function collectColumnRefs(expr, out) {
+  if (!expr) return;
   switch (expr.type) {
     case "col":
-      return expr.table ? expr.table.toLowerCase() === alias : false;
+      out.push(expr);
+      break;
     case "binary":
-      return referencesTable(expr.left, alias) || referencesTable(expr.right, alias);
+      collectColumnRefs(expr.left, out);
+      collectColumnRefs(expr.right, out);
+      break;
     case "unary":
-      return referencesTable(expr.arg, alias);
+      collectColumnRefs(expr.arg, out);
+      break;
     case "call":
-      return expr.args.some((a) => referencesTable(a, alias));
+      for (const a of expr.args) collectColumnRefs(a, out);
+      break;
+    case "in":
+      collectColumnRefs(expr.expr, out);
+      for (const item of expr.list) collectColumnRefs(item, out);
+      break;
+    case "isnull":
+      collectColumnRefs(expr.expr, out);
+      break;
     case "between":
-      return (
-        referencesTable(expr.expr, alias) ||
-        referencesTable(expr.low, alias) ||
-        referencesTable(expr.high, alias)
-      );
+      collectColumnRefs(expr.expr, out);
+      collectColumnRefs(expr.low, out);
+      collectColumnRefs(expr.high, out);
+      break;
     case "case":
-      return (
-        referencesTable(expr.operand, alias) ||
-        expr.whens.some(
-          (w) => referencesTable(w.cond, alias) || referencesTable(w.result, alias),
-        ) ||
-        referencesTable(expr.elseExpr, alias)
-      );
+      collectColumnRefs(expr.operand, out);
+      for (const w of expr.whens) {
+        collectColumnRefs(w.cond, out);
+        collectColumnRefs(w.result, out);
+      }
+      collectColumnRefs(expr.elseExpr, out);
+      break;
     default:
-      return false;
+      break;
   }
+}
+
+function referencesTable(expr, alias) {
+  const refs = [];
+  collectColumnRefs(expr, refs);
+  return refs.some((r) => r.table && r.table.toLowerCase() === alias);
+}
+
+function referencesOnlyTable(expr, alias) {
+  const refs = [];
+  collectColumnRefs(expr, refs);
+  return refs.length > 0 && refs.every((r) => r.table && r.table.toLowerCase() === alias);
 }
 
 function resolveGroupByExprs(groupByList, selectItems) {
@@ -750,7 +773,7 @@ function evalBinaryOp(op, l, r) {
         .replace(/%/g, ".*")
         .replace(/_/g, ".") +
       "$";
-    const ok = new RegExp(regexStr, "i").test(String(l));
+    const ok = new RegExp(regexStr, "is").test(String(l));
     return op === "LIKE" ? ok : !ok;
   }
   if (op === "+" || op === "-" || op === "*" || op === "/") {

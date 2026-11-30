@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,211 +7,315 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none';"
   />
-  <title>Smokeglass — Blindfolded Local AI (Zero-Server WASM Workbench)</title>
+  <title>Smokeglass — The Airlock Chamber for Blindfolded Local AI</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f5f3ee'/%3E%3Crect x='6' y='6' width='8' height='20' rx='1.5' fill='%23161614'/%3E%3Crect x='17' y='6' width='9' height='20' rx='1.5' fill='none' stroke='%23161614' stroke-width='2'/%3E%3Cpath d='M17 12L26 6M17 18L26 12M17 24L26 18' stroke='%23127a43' stroke-width='1.8'/%3E%3C/svg%3E"
+  />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true">SG</div>
-      <div>
-        <h1>Smokeglass</h1>
-        <p class="subtitle">Blindfolded Local AI · Rust WASM Airlock · Offline SQL Worker</p>
+  <!-- TOP TELEMETRY STRIP -->
+  <header class="instrument-bar">
+    <div class="bar-left">
+      <div class="wordmark">
+        <span class="slit-icon" aria-hidden="true"><span></span><span></span></span>
+        <span class="wordmark-text">SMOKEGLASS</span>
+        <span class="wordmark-sub">AIRLOCK WORKBENCH</span>
       </div>
+      <span id="wasm-status" class="telemetry-chip chip-warn">INIT WASM…</span>
+      <span id="worker-status" class="telemetry-chip">WORKER IDLE</span>
     </div>
-    <div class="status-pills">
-      <span id="wasm-status" class="pill pill-warn">Loading Rust WASM…</span>
-      <span id="worker-status" class="pill pill-neutral">Worker Idle</span>
-      <span id="token-status" class="pill pill-neutral">0 private tokens indexed</span>
-      <span id="egress-status" class="pill pill-neutral">0 outbound bytes sent</span>
+
+    <div class="bar-right">
+      <span id="token-status" class="telemetry-metric"><strong>0</strong> tokens guarded</span>
+      <span class="divider-dot" aria-hidden="true">·</span>
+      <span id="egress-status" class="telemetry-metric"><strong>0 B</strong> transmitted</span>
+      <button id="ledger-open-btn" type="button" class="bar-btn">
+        Ledger <span id="ledger-count" class="count-badge">0</span>
+      </button>
+      <button id="theme-toggle-btn" type="button" class="bar-btn" aria-label="Switch color theme">
+        ☾ Smoke
+      </button>
     </div>
   </header>
 
-  <main class="workspace-grid">
-    <!-- PANE 1: Local Private Data -->
-    <section class="panel" aria-labelledby="pane-local-title">
-      <div class="panel-header">
-        <h2 id="pane-local-title">1. Local Private Files</h2>
-        <span class="tag">Stays in Browser RAM</span>
+  <!-- MAIN SPLIT CHAMBER: [PRIVATE VAULT] | [FROSTED AIRLOCK MEMBRANE] | [CLOUD BLINDFOLD & OFFLINE BENCH] -->
+  <main class="chamber">
+    <!-- LEFT ZONE: THE PRIVATE VAULT -->
+    <aside class="vault-zone" aria-labelledby="vault-heading">
+      <div class="zone-label-row">
+        <div>
+          <span class="zone-kicker">SIDE A · LOCAL BROWSER RAM</span>
+          <h1 id="vault-heading" class="zone-title">Private Vault</h1>
+        </div>
+        <span class="seal-pill seal-vault">NEVER TRANSMITTED</span>
       </div>
 
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop CSV or TSV files here">
+      <p class="zone-lede">
+        Real spreadsheets live strictly on this side of the glass. Every private cell is indexed locally by Rust WASM before anything can cross.
+      </p>
+
+      <!-- Tactile Intake Slot -->
+      <div id="dropzone" class="intake-slot" role="region" aria-label="Local file intake dropzone">
         <input id="file-input" type="file" accept=".csv,.tsv,.tab,.txt" multiple hidden />
-        <p class="drop-title">Drop 1 or more <code>.csv</code> / <code>.tsv</code> files here</p>
-        <p class="drop-hint">Multi-file drops automatically enable multi-table SQL joins and schema-only join hints.</p>
-        <div class="drop-actions">
-          <button id="browse-btn" type="button" class="btn btn-primary">Choose Local File(s)</button>
-          <button id="sample-btn" type="button" class="btn">Load 2-Table Synthetic Demo</button>
-          <button id="clear-btn" type="button" class="btn btn-ghost">Clear</button>
+        <div class="intake-slot-bar" aria-hidden="true"></div>
+        <p class="intake-title">Drop local <code>.csv</code> or <code>.tsv</code> files</p>
+        <p class="intake-sub">Drop multiple tables to unlock schema-only join hints &amp; offline SQL joins.</p>
+        <div class="intake-actions">
+          <button id="browse-btn" type="button" class="btn btn-ink">Select Files</button>
+          <button id="sample-btn" type="button" class="btn">Load 2-Table Demo</button>
+          <button id="clear-btn" type="button" class="btn btn-quiet" disabled>Clear</button>
         </div>
       </div>
 
-      <div id="table-list" class="table-list" aria-live="polite">
-        <p class="empty-note">No files loaded yet. Your private rows never leave this browser tab.</p>
+      <!-- Loaded Tables -->
+      <div id="table-list" class="vault-tables" aria-live="polite">
+        <div class="empty-well">Vault empty. Load a local file or run the 2-table demo.</div>
       </div>
 
-      <div id="header-warning" class="alert alert-warn hidden" role="alert"></div>
+      <div id="header-warning" class="ribbon ribbon-warn hidden" role="alert"></div>
 
-      <div class="controls-grid">
-        <label class="field">
-          <span>k-anonymity threshold</span>
-          <input id="opt-k" type="number" min="1" max="1000" value="5" />
-        </label>
-        <label class="field">
-          <span>Synthetic rows</span>
-          <input id="opt-rows" type="number" min="0" max="50" value="5" />
-        </label>
-        <label class="field">
-          <span>Seed</span>
-          <input id="opt-seed" type="number" min="0" value="42" />
-        </label>
-        <label class="field field-check">
-          <input id="opt-strict" type="checkbox" />
-          <span>Strict Airlock (min 3 chars)</span>
-        </label>
-      </div>
-
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>Frosted Envelope (<code id="envelope-schema-label">smokeglass-envelope-v1</code>)</h3>
-          <button id="copy-envelope-btn" type="button" class="btn btn-sm">Copy JSON</button>
+      <!-- Real Private Preview (Eyes Only!) -->
+      <section class="vault-preview-block">
+        <div class="block-head">
+          <span class="block-kicker">RAW EYES-ONLY PEEK</span>
+          <span id="vault-preview-meta" class="mono-dim">—</span>
         </div>
-        <pre id="envelope-preview" class="code-box">Load a CSV or click "Load 2-Table Synthetic Demo" to inspect the frosted schema envelope.</pre>
-      </div>
-    </section>
-
-    <!-- PANE 2: Live Airlock Byte Inspector & BYOK LLM -->
-    <section class="panel" aria-labelledby="pane-airlock-title">
-      <div class="panel-header">
-        <h2 id="pane-airlock-title">2. Airlock Byte Inspector</h2>
-        <span class="tag tag-accent">Compiled Rust Core</span>
-      </div>
-
-      <div id="airlock-meter" class="airlock-meter meter-idle" role="status" aria-live="polite">
-        <div class="meter-dot" aria-hidden="true"></div>
-        <div class="meter-body">
-          <strong id="meter-title">AIRLOCK STANDBY</strong>
-          <span id="meter-detail">Load local data to index private tokens and inspect outbound bytes in real time.</span>
+        <div id="vault-preview-wrap" class="mini-table-wrap">
+          <div class="empty-well">Real rows stay visible only to you here — never across the glass.</div>
         </div>
-      </div>
+      </section>
 
-      <div id="leak-details" class="leak-details hidden"></div>
-
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>Analysis Prompt (Sent Blindfolded)</h3>
+      <!-- Optical Aperture Controls -->
+      <section class="aperture-strip" aria-label="Privacy aperture settings">
+        <div class="block-head">
+          <span class="block-kicker">PRIVACY APERTURE</span>
+          <label class="strict-toggle">
+            <input id="opt-strict" type="checkbox" />
+            <span>Strict (3-char)</span>
+          </label>
         </div>
-        <textarea id="question-input" rows="2" class="text-input" placeholder="e.g., Join orders with departments and compute total revenue and order count by department, ordered descending.">Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.</textarea>
-      </div>
+        <div class="aperture-dials">
+          <label class="dial">
+            <span>k-anonymity</span>
+            <input id="opt-k" type="number" min="1" max="1000" value="5" />
+          </label>
+          <label class="dial">
+            <span>Synth rows</span>
+            <input id="opt-rows" type="number" min="0" max="50" value="5" />
+          </label>
+          <label class="dial">
+            <span>Seed</span>
+            <input id="opt-seed" type="number" min="0" value="42" />
+          </label>
+        </div>
+      </section>
+    </aside>
 
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>Live Outbound Payload Inspector</h3>
-          <div class="btn-row">
-            <button id="reset-payload-btn" type="button" class="btn btn-sm">Rebuild Prompt</button>
-            <button id="inject-leak-btn" type="button" class="btn btn-sm btn-danger-outline">Test Leak Block</button>
+    <!-- CENTER PHYSICAL BARRIER: THE FROSTED AIRLOCK MEMBRANE -->
+    <div id="airlock-membrane" class="membrane membrane-idle" role="status" aria-live="polite" aria-label="Live Airlock status">
+      <div class="membrane-glass">
+        <div class="membrane-beam" aria-hidden="true"></div>
+        <div class="membrane-badge">
+          <span class="membrane-dot" aria-hidden="true"></span>
+          <span id="membrane-label" class="membrane-text">AIRLOCK STANDBY</span>
+        </div>
+        <div class="membrane-beam" aria-hidden="true"></div>
+      </div>
+    </div>
+
+    <!-- RIGHT ZONE: THROUGH THE SMOKEGLASS -->
+    <section class="glass-zone" aria-label="Airlock Inspector and Offline Execution Bench">
+      <!-- Focal Stage Tabs -->
+      <nav class="stage-tabs" role="tablist" aria-label="Workbench stages">
+        <button id="tab-airlock" type="button" class="stage-tab active" role="tab" aria-selected="true" aria-controls="view-airlock">
+          <span class="tab-num">01</span>
+          <span class="tab-name">Through the Glass</span>
+          <span class="tab-sub">What the AI Sees</span>
+        </button>
+        <button id="tab-bench" type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="view-bench">
+          <span class="tab-num">02</span>
+          <span class="tab-name">Offline Bench</span>
+          <span id="bench-tab-sub" class="tab-sub">Local SQL &amp; Export</span>
+        </button>
+      </nav>
+
+      <!-- STAGE 01: AIRLOCK INSPECTOR & BLINDFOLDED VIEW -->
+      <div id="view-airlock" class="stage-panel" role="tabpanel" aria-labelledby="tab-airlock">
+        <!-- Hero Verdict Banner -->
+        <div id="airlock-meter" class="verdict-banner verdict-idle">
+          <div class="verdict-left">
+            <span class="verdict-lamp" aria-hidden="true"></span>
+            <div>
+              <div id="meter-title" class="verdict-headline">AIRLOCK STANDBY</div>
+              <div id="meter-detail" class="verdict-sub">Load data into the Private Vault to frost schemas and arm the Rust WASM scanner.</div>
+            </div>
+          </div>
+          <div class="verdict-stats">
+            <span id="payload-bytes" class="mono-stat">0 B</span>
+            <span id="payload-sha" class="mono-dim">SHA-256 —</span>
           </div>
         </div>
-        <p class="micro-note">
-          Every character below is scanned live by <code>smokeglass.wasm</code> across raw, JSON-escaped, hex, Base64, and URL-encoded forms. Try pasting a private cell to watch the Airlock turn red.
-        </p>
-        <textarea id="outbound-payload" rows="9" class="code-input" spellcheck="false" placeholder="Exact outbound prompt payload appears here..."></textarea>
-        <div class="payload-meta">
-          <span id="payload-bytes">0 bytes</span>
-          <span id="payload-sha">SHA-256: —</span>
+
+        <!-- Leak Diagnostics (Appears immediately on RED BLOCK) -->
+        <div id="leak-details" class="leak-callout hidden" role="alert"></div>
+
+        <!-- Question + Quick Action Strip -->
+        <div class="prompt-strip">
+          <div class="block-head">
+            <label for="question-input" class="block-kicker">BLINDFOLDED TASK PROMPT</label>
+            <div class="inline-actions">
+              <button id="inject-leak-btn" type="button" class="btn btn-sm btn-danger-outline" disabled>Probe Leak Block</button>
+              <button id="reset-payload-btn" type="button" class="btn btn-sm" disabled>Reset Wire</button>
+              <button id="dry-run-log-btn" type="button" class="btn btn-sm" disabled>Dry-Run Log</button>
+            </div>
+          </div>
+          <textarea id="question-input" rows="2" class="prompt-input" placeholder="Ask a question about your tables — only the frosted schema crosses the glass...">Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.</textarea>
         </div>
+
+        <!-- Sub-view Switch: Visual Frosted Silhouettes vs Exact Outbound Wire Bytes -->
+        <div class="inspector-frame">
+          <div class="inspector-toolbar">
+            <div class="seg-control" role="tablist" aria-label="Inspector view">
+              <button id="subtab-silhouette" type="button" class="seg-btn active" role="tab" aria-selected="true" aria-controls="pane-silhouette">Frosted Silhouette</button>
+              <button id="subtab-wire" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="pane-wire">Exact Wire Bytes</button>
+              <button id="subtab-envelope" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="pane-envelope">
+                Envelope JSON (<span id="envelope-schema-label">v1</span>)
+              </button>
+            </div>
+            <button id="copy-envelope-btn" type="button" class="btn btn-sm" disabled>Copy Envelope</button>
+          </div>
+
+          <!-- Sub-view A: Visual Frosted Schema & Join Hints -->
+          <div id="pane-silhouette" class="inspector-body" role="tabpanel" aria-labelledby="subtab-silhouette">
+            <div id="silhouette-canvas" class="silhouette-grid">
+              <div class="empty-well">
+                Load your files on the left to watch real private columns dissolve into frosted silhouettes, coarse bounds, k-anonymous tags, and synthetic placeholders.
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-view B: Live Editable Wire Payload Scanned by WASM -->
+          <div id="pane-wire" class="inspector-body hidden" role="tabpanel" aria-labelledby="subtab-wire">
+            <p class="wire-note">
+              Every keystroke below is scanned in real time by <code>smokeglass.wasm</code> for raw, JSON-escaped, hex, Base64, and URL-encoded leaks. Try pasting any private cell from the Vault.
+            </p>
+            <textarea id="outbound-payload" rows="12" class="wire-editor" spellcheck="false" placeholder="Exact outbound prompt payload appears here..."></textarea>
+          </div>
+
+          <!-- Sub-view C: Raw Envelope JSON -->
+          <div id="pane-envelope" class="inspector-body hidden" role="tabpanel" aria-labelledby="subtab-envelope">
+            <pre id="envelope-preview" class="code-well">Load data to generate the frosted schema envelope.</pre>
+          </div>
+        </div>
+
+        <!-- Optional BYOK Cloud Transmit Bar -->
+        <details class="byok-drawer">
+          <summary>
+            <span class="summary-title">Cloud LLM Gate (Optional BYOK · Key lives in RAM only)</span>
+            <span class="summary-hint">or switch directly to 02 Offline Bench</span>
+          </summary>
+          <div class="byok-fields">
+            <label class="dial">
+              <span>Provider</span>
+              <select id="llm-provider">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="custom">Custom / Local Ollama</option>
+              </select>
+            </label>
+            <label class="dial">
+              <span>Model</span>
+              <input id="llm-model" type="text" value="gpt-4.1" />
+            </label>
+            <label class="dial dial-wide">
+              <span>Endpoint URL</span>
+              <input id="llm-endpoint" type="url" value="https://api.openai.com/v1/chat/completions" />
+            </label>
+            <label class="dial dial-wide">
+              <span>API Key (RAM only — never written to storage)</span>
+              <input id="llm-apikey" type="password" autocomplete="off" placeholder="sk-..." />
+            </label>
+          </div>
+          <div class="byok-actions">
+            <button id="send-llm-btn" type="button" class="btn btn-ink" disabled>Approve &amp; Transmit Inspected Bytes →</button>
+            <span id="llm-status" class="mono-dim"></span>
+          </div>
+        </details>
       </div>
 
-      <details class="byok-box">
-        <summary>Optional Cloud LLM (BYOK — API key stays in RAM only, never saved)</summary>
-        <div class="byok-grid">
-          <label class="field">
-            <span>Provider</span>
-            <select id="llm-provider">
-              <option value="openai">OpenAI (Chat Completions)</option>
-              <option value="anthropic">Anthropic (Messages)</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="custom">Custom OpenAI-Compatible</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Model</span>
-            <input id="llm-model" type="text" value="gpt-4.1" />
-          </label>
-          <label class="field field-wide">
-            <span>Endpoint URL</span>
-            <input id="llm-endpoint" type="url" value="https://api.openai.com/v1/chat/completions" />
-          </label>
-          <label class="field field-wide">
-            <span>API Key (RAM only)</span>
-            <input id="llm-apikey" type="password" autocomplete="off" placeholder="sk-... (optional; SQL workbench also works 100% offline)" />
-          </label>
-        </div>
-        <div class="btn-row">
-          <button id="send-llm-btn" type="button" class="btn btn-primary" disabled>Approve &amp; Send Inspected Bytes</button>
-          <button id="dry-run-log-btn" type="button" class="btn">Dry-Run Audit Log</button>
-        </div>
-        <p id="llm-status" class="micro-note"></p>
-      </details>
-
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>Egress Audit Log (<code>smokeglass-egress-log-v1</code>)</h3>
-          <button id="download-egress-btn" type="button" class="btn btn-sm">Download .ndjson</button>
-        </div>
-        <pre id="egress-log-box" class="code-box code-box-sm">No outbound inspections recorded yet.</pre>
-      </div>
-    </section>
-
-    <!-- PANE 3: Offline SQL Worker, Chart & Exports -->
-    <section class="panel" aria-labelledby="pane-offline-title">
-      <div class="panel-header">
-        <h2 id="pane-offline-title">3. Offline SQL Sandbox &amp; Export</h2>
-        <span class="tag tag-ok">Network Disabled</span>
-      </div>
-
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>SQL Analysis Script (Runs Locally Against Real Rows)</h3>
-          <div class="btn-row">
+      <!-- STAGE 02: OFFLINE EXECUTION BENCH & ARTIFACT PRESS -->
+      <div id="view-bench" class="stage-panel hidden" role="tabpanel" aria-labelledby="tab-bench">
+        <div class="bench-header">
+          <div>
+            <span class="block-kicker">OFFLINE WEB WORKER · ZERO NETWORK ACCESS</span>
+            <p id="worker-probe-msg" class="bench-sub">Executes strictly read-only SQL against real local tables in browser RAM.</p>
+          </div>
+          <div class="inline-actions">
             <button id="probe-worker-btn" type="button" class="btn btn-sm">Verify Net Lockdown</button>
-            <button id="run-sql-btn" type="button" class="btn btn-primary btn-sm">Run Offline</button>
+            <button id="run-sql-btn" type="button" class="btn btn-ink" disabled>Run Offline ⌘↵</button>
           </div>
         </div>
-        <textarea id="sql-editor" rows="7" class="code-input" spellcheck="false" placeholder="SELECT ... FROM ..."></textarea>
-        <p id="worker-probe-msg" class="micro-note"></p>
-      </div>
 
-      <div id="sql-error-box" class="alert alert-danger hidden" role="alert">
-        <div class="error-head">
-          <strong>Offline Execution Error (Scrubbed by Rust WASM Airlock)</strong>
-          <button id="repair-llm-btn" type="button" class="btn btn-sm">Scrub &amp; Repair (<span id="repair-counter">0/2</span>)</button>
-        </div>
-        <pre id="scrubbed-error-text" class="code-box code-box-sm"></pre>
-      </div>
+        <textarea id="sql-editor" rows="9" class="wire-editor sql-editor" spellcheck="false" placeholder="SELECT ... FROM ..."></textarea>
 
-      <div class="subpanel">
-        <div class="subpanel-head">
-          <h3>Local Chart &amp; Results Preview</h3>
-          <span id="result-meta" class="micro-note">Not executed yet</span>
+        <!-- WASM-Scrubbed Error & Bounded Repair -->
+        <div id="sql-error-box" class="leak-callout hidden" role="alert">
+          <div class="error-head">
+            <strong>Offline Error (Scrubbed by Rust WASM Airlock)</strong>
+            <button id="repair-llm-btn" type="button" class="btn btn-sm">Scrub &amp; Repair (<span id="repair-counter">0/2</span>)</button>
+          </div>
+          <pre id="scrubbed-error-text" class="code-well code-well-sm"></pre>
         </div>
-        <div id="chart-container" class="chart-box">
-          <p class="empty-note">Run a query offline to visualize numeric results locally.</p>
-        </div>
-        <div id="result-table-wrap" class="table-wrap"></div>
-      </div>
 
-      <div class="export-bar">
-        <button id="export-csv-btn" type="button" class="btn" disabled>Download CSV</button>
-        <button id="export-html-btn" type="button" class="btn btn-primary" disabled>Export Offline HTML Dashboard</button>
-        <button id="export-spindle-btn" type="button" class="btn" disabled>Export .spindle Bundle</button>
+        <!-- Editorial Results Canvas -->
+        <div class="results-canvas">
+          <div class="block-head">
+            <span class="block-kicker">LOCAL OUTPUT &amp; VISUALIZATION</span>
+            <span id="result-meta" class="mono-dim">Not executed yet</span>
+          </div>
+          <div id="chart-container" class="chart-stage">
+            <div class="empty-well">Run a SQL query offline to render local proportional charts and tabular outputs.</div>
+          </div>
+          <div id="result-table-wrap" class="result-table-wrap"></div>
+        </div>
+
+        <!-- Artifact Press -->
+        <div class="press-bar">
+          <span class="block-kicker">ARTIFACT PRESS</span>
+          <div class="inline-actions">
+            <button id="export-csv-btn" type="button" class="btn btn-sm" disabled>Download CSV</button>
+            <button id="export-html-btn" type="button" class="btn btn-sm btn-ink" disabled>Export Offline HTML Report</button>
+            <button id="export-spindle-btn" type="button" class="btn btn-sm" disabled>Export .spindle Bundle</button>
+          </div>
+        </div>
       </div>
     </section>
   </main>
 
-  <footer class="footer">
-    <span>Smokeglass · Zero-Server Static Browser Edition · MIT Licensed · 0 Private Rows Ever Leave Your Machine</span>
-  </footer>
+  <!-- SLIDE-OVER AUDIT LEDGER DRAWER -->
+  <div id="ledger-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="ledger-drawer" class="ledger-drawer hidden" role="dialog" aria-modal="true" aria-label="Airlock Egress Audit Ledger">
+    <div class="drawer-head">
+      <div>
+        <span class="block-kicker">APPEND-ONLY PROOF</span>
+        <h2>Egress Audit Ledger</h2>
+      </div>
+      <div class="inline-actions">
+        <button id="download-egress-btn" type="button" class="btn btn-sm" disabled>Download .ndjson</button>
+        <button id="ledger-close-btn" type="button" class="btn btn-sm btn-quiet" aria-label="Close ledger">✕</button>
+      </div>
+    </div>
+    <p class="drawer-note">
+      Every Airlock inspection and outbound transmit is hashed (<code>SHA-256</code>) under schema <code>smokeglass-egress-log-v1</code>.
+    </p>
+    <div id="egress-log-list" class="ledger-entries">
+      <div class="empty-well">No Airlock inspections logged yet.</div>
+    </div>
+  </aside>
 
   <script type="module" src="./app.mjs"></script>
 </body>
