@@ -1,95 +1,147 @@
-# smokeglass
+# SmokeGlass
 
-**Blindfolded Local AI — crunch private spreadsheets, CSVs, Excel workbooks, PDFs, and SQLite databases with frontier LLMs that never see a single real row.**
+[![CI](https://github.com/SiliconState/SmokeGlass/actions/workflows/ci.yml/badge.svg)](https://github.com/SiliconState/SmokeGlass/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-zero%20unsafe%20%7C%20wasm32-orange.svg)](Cargo.toml)
 
-Status: **All Milestones (M0–M4) complete** — pure `wasm32`-ready `smokeglass-core` profiler & multi-encoding Airlock engine, native CLI with CSV/TSV/SQLite/Excel (`.xlsx`)/PDF loaders, multi-table `--join` workspaces, network-disabled offline Python/SQLite runner, self-contained zero-CDN offline HTML dashboards, `.spindle` bundle export (`spindle-bundle-v1`), and zero-server static browser workbench powered by compiled Rust WASM (`web/`).
+**Blindfolded Local AI — analyze private CSV, TSV, Excel, PDF, and SQLite data with frontier LLMs that never see a single real row.**
 
----
-
-## Why `smokeglass` Exists
-
-Accountants, analysts, founders, doctors, lawyers, and engineers want frontier AI (Claude, GPT, Gemini) to clean messy payroll sheets, reconcile invoices, join SQLite/Excel exports, and build charts — **without uploading confidential customer/financial/patient rows to a third-party cloud API**.
-
-"Local 7B models" struggle with complex multi-sheet reconciliation and Python/SQL edge cases. Cloud uploads violate privacy policies, NDAs, HIPAA/GDPR boundaries, and common sense.
-
-`smokeglass` solves this with **Blindfolded Execution**:
-
-1. **Local Frosted Profiling:** Your files stay strictly on your machine (or inside your browser tab). `smokeglass` inspects headers, inferred column types, null rates, coarse rounded bounds, schema-only join hints, and generates **synthetic fake rows** — never real cell values, never rare/unique identifiers, never hidden workbook/PDF metadata.
-2. **Airlock Byte Inspector:** Before *any* byte leaves your device to an LLM API — including follow-up **error-repair tracebacks** — `smokeglass`'s `AirlockGate` scans the exact outbound payload against a unified index of all private cells (raw, JSON-escaped, hex, Base64, percent-encoded) and **fails closed** if any private token would leak. Every allowed outbound payload is logged in `egress.ndjson` (`smokeglass-egress-log-v1`) and visible in a live **Airlock Byte Inspector**.
-3. **Offline Local Execution & Rich Exports:** The frontier LLM writes Python or SQL strictly against the frosted schema and synthetic rows. `smokeglass` executes that code **offline** (no network access) against your real private files locally and exports clean CSVs, self-contained zero-CDN interactive HTML dashboards, or open `.spindle` workflow bundles.
+SmokeGlass separates **code generation** (frontier cloud LLMs writing analytical Python or SQL) from **private data access** (offline local execution against your real files) using a mechanically auditable **Airlock Boundary** written in zero-`unsafe` Rust — running both as a native CLI and as a zero-server WebAssembly browser workbench.
 
 ---
 
-## Design Principles
+## How It Works
 
-1. **The LLM is blindfolded by construction:** Real data rows never enter the synthetic row generator (`synth.rs`) or join-hint generator (`infer_join_hints`) — both accept ONLY frosted `&TableProfile`s.
-2. **Tracebacks are an exfiltration vector too:** When LLM-generated code fails on real data, a raw traceback like `ValueError: invalid literal for int(): 'Alice SSN 123-45-6789'` would leak private data on the repair turn. `smokeglass` scrubs and Airlock-gates every execution traceback before any bounded repair turn (`<= 2`) can leave.
-3. **k-anonymity & coarse bounds by default:** Unique categories (counts below `k`), high-cardinality text columns, and exact extreme outliers are suppressed or coarsened so real records cannot be reconstructed from summary statistics.
-4. **Honest threat boundaries:** `smokeglass` provides practical, mechanically auditable zero-row-egress engineering — NOT formal differential privacy or cryptographic MPC. See [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md).
-5. **Zero-panic, `#![forbid(unsafe_code)]` Rust core (`wasm32`-ready):** The exact same pure Rust profiler, Airlock engine, HTML dashboard renderer, and `.spindle` ZIP bundler compile natively for the CLI and to WebAssembly (`web/wasm/smokeglass.wasm`, 5 stdio/env WASI imports only) for the zero-server browser app.
+```text
+Private Local Files (CSV / TSV / Excel / PDF / SQLite)
+        │
+        ▼
+┌──────────────────────────────┐
+│  1. Local Frosted Profiler   │  Types, null %, coarse rounded bounds,
+│     (smokeglass-core)        │  k-anonymous tags, schema-only join hints,
+│                              │  & synthetic fake rows (0 real cells)
+└──────────────┬───────────────┘
+               ▼
+┌──────────────────────────────┐
+│  2. Airlock Byte Inspector   │  Scans every outbound wire byte against all
+│     (Raw / JSON / Hex /      │  private cells before any socket write or fetch.
+│      Base64 / URL-encoded)   │  Fails closed + appends SHA-256 audit log.
+└──────────────┬───────────────┘
+               │  Frosted schema only (0 private rows)
+               ▼
+        Cloud Frontier LLM  ──▶  Generated Python / SQL
+                                         │
+                                         ▼
+┌──────────────────────────────┐
+│  3. Offline Local Sandbox    │  Runs with network disabled against real files.
+│     + Traceback Airlock      │  Errors are scrubbed + re-scanned before repair.
+└──────────────┬───────────────┘
+               ▼
+   Local CSV · Self-Contained Offline HTML Dashboard · .spindle Bundle
+```
+
+1. **Local Frosted Profiling:** Your files stay strictly on your machine (or in local browser RAM). SmokeGlass extracts headers, inferred column types, null rates, coarsened numeric ranges, k-anonymous frequent labels, schema-only join hints, and **deterministic fake rows**. Unique identifiers, rare categories (`< k`), exact numeric outliers, and hidden Excel/PDF metadata are suppressed by construction.
+2. **Airlock Byte Inspector:** Before *any* byte leaves your device — including error-repair tracebacks — `AirlockGate` scans the exact outbound payload against a unified private-cell index across all loaded tables (raw, JSON-escaped, hex, Base64 across all 3 alignment offsets, and percent-encoded) and **fails closed** on any match. Every inspection and approved send is recorded in an append-only `egress.ndjson` ledger (`smokeglass-egress-log-v1`).
+3. **Offline Execution & Portable Exports:** Generated SQL or Python runs strictly offline against your real data and exports clean CSVs, zero-CDN interactive HTML dashboards (Light/Dark mode, `default-src 'none'` CSP), or open `.spindle` workflow archives (`spindle-bundle-v1`, structurally excluding raw private inputs).
 
 ---
 
-## Quick Start (Native CLI)
+## Two Ways to Run SmokeGlass
+
+### 1. Zero-Server Browser Workbench — *The Airlock Chamber* (`web/`)
+A 100% static browser app with zero backend server, zero external CDNs, and zero `localStorage` writes, powered by the compiled Rust core (`web/wasm/smokeglass.wasm`):
+
+- **Physical Airlock Layout:** `[Private Vault (Local RAM)] | [Live Frosted Airlock Membrane] | [Through the Glass & Offline Bench]` with Daylight Paper (light) and Smoked Noir (dark) themes.
+- **Visual Frosted Silhouettes:** Inspect redacted columns, `SG-005` PII header warnings, k-anonymous category pills, coarse bounds, schema-only join hints, and synthetic placeholder rows alongside a Raw Eyes-Only Peek of your local files.
+- **Real-Time Leak Firewall:** Edit outbound wire bytes live or click **Probe Leak Block** to watch the Rust WASM scanner slam the Airlock red on any raw or encoded private cell.
+- **Net-Locked Offline SQL Worker:** Runs multi-table analytical SQL (`SELECT`, `INNER`/`LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `CASE WHEN`, `ORDER BY`, `LIMIT`) inside a Web Worker that strips and freezes all network APIs (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon`, etc.) before receiving any rows.
+- **One-Click Exports:** Download CSV results, self-contained offline HTML reports, `.ndjson` egress audit logs, or `.spindle` bundles.
 
 ```sh
-# Inspect tables in a SQLite DB or worksheet names in an Excel .xlsx workbook
-smokeglass tables path/to/private.db
-smokeglass tables path/to/workbook.xlsx
+# Serve the static browser workbench locally
+python3 -m http.server --bind 127.0.0.1 -d web 8080
+# Open http://127.0.0.1:8080/
+```
 
-# Profile a single CSV/TSV/SQLite/Excel/PDF table OR a multi-table join workspace
-smokeglass profile path/to/orders.csv --rows 5 --pretty
-smokeglass profile path/to/workbook.xlsx --table Payroll --pretty
-smokeglass profile path/to/invoices.pdf --pretty
-smokeglass profile orders.csv --join company.xlsx:Departments --pretty
+See [`web/README.md`](web/README.md) for deployment (GitHub Pages / Cloudflare Pages) and WASM build details.
 
-# Mechanically verify an outbound LLM prompt or error traceback leaks ZERO real cells
-smokeglass check-egress orders.csv outbound_prompt.txt --join company.xlsx:Departments
+### 2. Native Rust CLI (`smokeglass`)
+Build from source (requires Rust 1.89+):
 
-# Dry-run the Airlock Byte Inspector (zero API key needed, zero network bytes sent)
+```sh
+cargo build --release -p smokeglass-cli
+./target/release/smokeglass --help
+```
+
+```sh
+# List tables in a SQLite database or worksheets in an Excel workbook
+smokeglass tables private.db
+smokeglass tables financials.xlsx
+
+# Profile a local file or multi-table workspace into a frosted JSON envelope
+smokeglass profile orders.csv --join financials.xlsx:Departments --rows 5 --pretty
+
+# Verify an outbound prompt or traceback leaks zero real cells across all joined tables
+smokeglass check-egress orders.csv outbound_prompt.txt --join financials.xlsx:Departments
+
+# Dry-run the Airlock Byte Inspector (no API key required, 0 network bytes sent)
 smokeglass run fixtures/sample_payroll.csv \
   --prompt "Summarize headcount and average salary by department" \
   --dry-run --egress-log egress.ndjson
 
-# Run end-to-end with multi-table joins, interactive Airlock confirmation,
-# offline HTML dashboard export, and .spindle workflow bundle export
+# Run end-to-end with interactive Airlock confirmation, offline execution, HTML report, & .spindle export
 OPENAI_API_KEY=... smokeglass run orders.csv \
-  --join company.xlsx:Departments \
+  --join financials.xlsx:Departments \
   --prompt "Join orders with departments and compute revenue totals by department" \
   --inspect --out-dir ./local_results \
   --html-report ./local_results/dashboard.html \
   --export-spindle ./local_results/session.spindle \
   --egress-log egress.ndjson
-
-# Standalone offline HTML dashboard or .spindle archive export
-smokeglass report ./local_results/summary.csv --out dashboard.html --egress-log egress.ndjson
-smokeglass export-spindle --out session.spindle --envelope env.json --script analysis.py --egress-log egress.ndjson
 ```
+
+See [`docs/CLI.md`](docs/CLI.md) for the complete command, flag, and provider reference (OpenAI, Anthropic, Gemini, and local OpenAI-compatible endpoints).
 
 ---
 
-## Zero-Server Static Browser Workbench (`web/`)
+## Security & Privacy Model
 
-Serve `web/` from any static host (GitHub Pages, Cloudflare Pages, or `python3 -m http.server -d web 8080`):
-
-- Executes the compiled Rust `smokeglass-core` profiler, Airlock Byte Inspector, traceback scrubber, HTML dashboard renderer, and `.spindle` bundler in-browser via `web/wasm/smokeglass.wasm` (`./web/build-wasm.sh` rebuilds it from `wasm/`).
-- Features multi-file drag-and-drop, a one-click 2-table synthetic demo, a live green/red Airlock verdict meter, an offline analytical SQL Web Worker (`web/offline-worker.mjs`) with frozen/disabled network globals, local SVG charts, offline HTML dashboard export, and `.spindle` download.
-
-```sh
-# Rebuild WASM binary and run Node.js 22 WASM + SQL worker integration tests
-./web/build-wasm.sh
-npm --prefix web test
-```
+- **Type-System Blindfold:** Both `generate_synthetic_table` (`core/src/synth.rs`) and `infer_join_hints` (`core/src/profile.rs`) accept only frosted `&TableProfile` structs — never `&RawTable`.
+- **Closed-Loop Traceback Airlock:** Runtime errors on real data (e.g., `ValueError: invalid literal: 'Alice SSN 123-45-6789'`) pass through `scrub_traceback()` and full `AirlockGate` multi-encoding inspection before any bounded repair turn (`<= 2`).
+- **Safe, Pure-Rust Core:** `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()` in production code, zero I/O in `smokeglass-core`, and minimal non-I/O WASI imports (zero filesystem or network syscalls) in `smokeglass.wasm`.
+- **Honest Boundaries:** SmokeGlass delivers deterministic, mechanically auditable zero-row-egress engineering — **not** formal ε-differential privacy or cryptographic MPC. Column headers, types, coarse bounds, and k-anonymous labels still describe your schema. Read [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) before deploying on sensitive workloads.
 
 ---
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) — Blindfolded pipeline, Rust WASM bridge, Airlock Byte Inspector, traceback scrubbing, and offline execution sandboxes.
-- [Specification](docs/SPEC.md) — `smokeglass-envelope-v1`, `smokeglass-workspace-envelope-v1`, `smokeglass-egress-log-v1`, `spindle-bundle-v1`, Excel/PDF extraction, k-anonymity suppression, and Airlock matching rules.
-- [Risk Register](docs/RISK_REGISTER.md) — Honest side-channel analysis (`SG-001`–`SG-012`) and explicit OS/browser boundaries.
-- [Roadmap](docs/ROADMAP.md) — Completed milestones M0–M4.
+| Document | Contents |
+| :--- | :--- |
+| [CLI Reference](docs/CLI.md) | Complete reference for all `smokeglass` commands, flags, formats, and BYOK providers |
+| [Browser Workbench Guide](web/README.md) | Serving the static Airlock Chamber UI, rebuilding `smokeglass.wasm`, and CSP notes |
+| [Architecture](docs/ARCHITECTURE.md) | Blindfolded pipeline, crate boundaries, WASM bridge, and offline execution sandboxes |
+| [Specification](docs/SPEC.md) | Envelope schemas (`v1` & workspace), suppression rules, Airlock matching, HTML reports, & `.spindle` bundles |
+| [Risk Register](docs/RISK_REGISTER.md) | Threat analysis (`SG-001`–`SG-012`), negative controls, and explicit OS/browser isolation limits |
+| [Roadmap](docs/ROADMAP.md) | Shipped capabilities and planned future work |
+| [Security Policy](SECURITY.md) | Private vulnerability reporting and privacy invariants |
+| [Contributing](CONTRIBUTING.md) | Engineering standards and verification gates |
+
+---
+
+## Building & Testing
+
+```sh
+# Rust workspace formatting, strict clippy, unit + integration tests, and wasm32 check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check -p smokeglass-core --target wasm32-unknown-unknown
+cargo deny check licenses
+
+# Rebuild WebAssembly module and run Node.js 22+ WASM + offline SQL worker tests
+./web/build-wasm.sh
+npm --prefix web test
+```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — Copyright (c) 2026 [SiliconState](https://github.com/SiliconState). See [LICENSE](LICENSE).

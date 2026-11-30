@@ -6,10 +6,10 @@
 
 Please **do not** open a public GitHub issue for Airlock bypasses, sandbox escapes, or privacy leaks.
 
-Report vulnerabilities via GitHub Private Vulnerability Reporting on `SiliconState/smokeglass` (or contact the SiliconState maintainers directly) with:
+Report vulnerabilities via GitHub Private Vulnerability Reporting on `SiliconState/SmokeGlass` (or contact the SiliconState maintainers directly) with:
 - A synthetic reproducer CSV/table (never send real personal/financial data!).
 - The outbound payload or sandbox action that bypassed the boundary.
-- Affected crate/module (`smokeglass-core`, `smokeglass-cli`, or `web/`).
+- Affected crate/module (`smokeglass-core`, `smokeglass-cli`, `smokeglass-wasm`, or `web/`).
 
 ## Privacy & Security Invariants
 

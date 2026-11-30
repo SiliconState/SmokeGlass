@@ -1,6 +1,6 @@
-# Agent Kickoff Brief — `smokeglass` (Milestone M1)
+# Engineering Kickoff Notes — `SmokeGlass` (Historical Archive)
 
-Welcome! This brief documents the Milestone M1 engineering deliverables for `SiliconState/smokeglass` (formerly scaffolded as `veilpane`).
+This archived engineering brief documents the original end-to-end CLI & sandbox acceptance criteria for `SiliconState/SmokeGlass`. For current user documentation, see [`README.md`](../README.md), [`docs/CLI.md`](CLI.md), and [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Context & First Reads
 1. Read `CLAUDE.md` (hard invariants — `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()`, pure `wasm32`-compatible `core/`, type-system blindfold, Airlock gates ALL outbound text including error tracebacks).

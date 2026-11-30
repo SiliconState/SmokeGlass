@@ -89,8 +89,8 @@ When two or more tables are loaded (via `--join` in the CLI or multi-file drop i
    - **PDF (`.pdf`):** Local vector text-layer table extractor (`lopdf`, MIT) decodes `BT`/`ET` positioned text spans (`Tm`, `Td`, `TD`, `T*`, `TL`, `Tj`, `TJ`, `'`, `"`), clusters `(x, y)` coordinates into rows/columns, deduplicates repeated multi-page table headers, and completely ignores PDF `/Info` metadata (`/Author`, `/Title`, `/Keywords`, XMP streams). Scanned image-only PDFs fail closed with a clear typed error.
 
 2. **Inferred Types (`ColumnType`):**
-   - `integer`: All non-empty cells parse as `i64` (excluding high-uniqueness `>= 9`-digit numeric IDs).
-   - `float`: All non-empty cells parse as finite `f64` (and at least one is non-integer).
+   - `integer`: All non-empty cells parse as `i64` (excluding leading-zero multi-digit codes such as ZIP/postal codes and high-uniqueness `>= 9`-digit numeric IDs, which remain strings/redacted identifiers).
+   - `float`: All non-empty cells parse as finite `f64` (excluding leading-zero codes and `>= 16`-digit integer IDs, with at least one non-integer value).
    - `boolean`: All non-empty cells match `true/false/yes/no/0/1` (case-insensitive).
    - `date`: All non-empty cells match strict ISO 8601 `YYYY-MM-DD` (valid calendar month/day) or ISO timestamp `YYYY-MM-DD[T ]HH:MM(:SS(.fff)?)?(Z|±HH:?MM)?` with no trailing free text.
    - `categorical`: Low-cardinality string column where:
@@ -168,5 +168,6 @@ Privacy & safety invariants:
 Exported via `smokeglass report`, `smokeglass run --html-report`, or the browser workbench (`smokeglass_core::render_html_report`):
 - Strict CSP meta tag: `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`
 - **Zero external CDNs** (no `<script src>`, no `<link href>`, no external fonts or network requests).
+- Built-in Light & Dark theme support (`prefers-color-scheme` detection + `#theme-toggle` button).
 - XSS-safe escaping of HTML attributes/text and inline JSON (`</script>`, `<!--`, `-->`, U+2028, U+2029 escaped before embedding).
-- Interactive client-side SVG bar charts, KPI summary cards, live search/sort table, CSV download, and embedded **Airlock Privacy Receipt** summarized from `egress.ndjson`.
+- Interactive client-side SVG bar charts (Y-axis scale ticks, viewport-clamped tooltips, leading-zero ZIP and 16+ digit account ID columns excluded from summable numeric metrics, smart primary-metric default), KPI summary cards, live search/sort table, CSV download, and embedded **Airlock Privacy Receipt** summarized from `egress.ndjson`.

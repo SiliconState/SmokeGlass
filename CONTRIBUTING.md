@@ -18,5 +18,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check -p smokeglass-core --target wasm32-unknown-unknown
+cargo deny check licenses
+./web/build-wasm.sh
 npm --prefix web test
 ```

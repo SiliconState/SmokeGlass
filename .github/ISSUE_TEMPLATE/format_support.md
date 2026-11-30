@@ -1,6 +1,6 @@
 ---
 name: Format support proposal
-about: Request local profiling & offline execution support for a new file format (e.g., Parquet, ODS, PDF tables)
+about: Request local profiling & offline execution support for a new file format (e.g., Parquet, DuckDB, JSONL, Arrow/Feather)
 labels: format
 ---
 

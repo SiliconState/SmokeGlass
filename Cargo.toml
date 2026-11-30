@@ -6,8 +6,8 @@ resolver = "2"
 version = "0.1.0-alpha.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/SiliconState/smokeglass"
-homepage = "https://github.com/SiliconState/smokeglass"
+repository = "https://github.com/SiliconState/SmokeGlass"
+homepage = "https://github.com/SiliconState/SmokeGlass"
 rust-version = "1.89"
 
 [workspace.lints.rust]
