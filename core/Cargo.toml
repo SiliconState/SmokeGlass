@@ -1,0 +1,17 @@
+[package]
+name = "smokeglass-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Pure, I/O-free, wasm32-compatible local table profiler, synthetic row generator, and Airlock byte-leakage gate for smokeglass."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

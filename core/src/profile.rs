@@ -1,0 +1,1072 @@
+//! Pure, I/O-free CSV/TSV parsing, column type inference, k-anonymity category suppression,
+//! coarse numeric bounding, and `smokeglass-envelope-v1` serialization (`docs/SPEC.md` §1–§2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::synth::{SyntheticRow, SyntheticTable, SyntheticValue};
+
+/// Schema discriminator string for single-table frosted envelopes (`SPEC.md` §1).
+pub const ENVELOPE_SCHEMA: &str = "smokeglass-envelope-v1";
+
+/// Schema discriminator string for multi-table frosted workspace envelopes (`SPEC.md` §1.2).
+pub const WORKSPACE_ENVELOPE_SCHEMA: &str = "smokeglass-workspace-envelope-v1";
+
+/// Parsed raw local table. MUST NEVER leave the local private zone or enter `synth.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl RawTable {
+    /// Construct a `RawTable` from externally loaded headers and rows (e.g., local SQLite),
+    /// applying the exact same header sanitization (`SG-007`) and row width normalization
+    /// as delimited text parsing.
+    pub fn from_parts(
+        raw_headers: Vec<String>,
+        raw_rows: Vec<Vec<String>>,
+    ) -> Result<Self, ProfileError> {
+        if raw_headers.is_empty() {
+            return Err(ProfileError::EmptyHeaderRow);
+        }
+        // Never silently truncate ragged rows wider than the header row — extending with
+        // placeholder `col_N` headers ensures `AirlockGate` indexes 100% of real private cells.
+        let max_row_width = raw_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let width = raw_headers.len().max(max_row_width);
+
+        let mut headers: Vec<String> = raw_headers
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| sanitize_header(&h, idx))
+            .collect();
+        for idx in headers.len()..width {
+            headers.push(format!("col_{idx}"));
+        }
+
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        for mut row in raw_rows {
+            row.resize(width, String::new());
+            rows.push(row);
+        }
+        Ok(Self { headers, rows })
+    }
+}
+
+/// Errors encountered while parsing local tabular input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileError {
+    EmptyInput,
+    EmptyHeaderRow,
+    UnterminatedQuote { line: usize },
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => write!(f, "input table is empty"),
+            Self::EmptyHeaderRow => write!(f, "table header row has no columns"),
+            Self::UnterminatedQuote { line } => {
+                write!(f, "unterminated quoted field on line {line}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+/// Configuration for privacy-preserving table profiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// Minimum frequency required before a categorical label may appear in `allowed_categories`.
+    pub k_anonymity_threshold: usize,
+    /// Maximum distinct values permitted for a column to qualify as `Categorical`.
+    pub max_categories: usize,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            k_anonymity_threshold: 5,
+            max_categories: 12,
+        }
+    }
+}
+
+/// Inferred column type (`SPEC.md` §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnType {
+    Integer,
+    Float,
+    Boolean,
+    Date,
+    Categorical,
+    FreeText,
+    IdentifierRedacted,
+}
+
+impl ColumnType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Float => "float",
+            Self::Boolean => "boolean",
+            Self::Date => "date",
+            Self::Categorical => "categorical",
+            Self::FreeText => "free_text",
+            Self::IdentifierRedacted => "identifier_redacted",
+        }
+    }
+}
+
+/// Frosted, zero-raw-row metadata for one column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnProfile {
+    pub name: String,
+    /// True if the header name itself looks like PII (email, SSN, long digit run) (`SG-005`).
+    pub header_warning: bool,
+    pub inferred_type: ColumnType,
+    pub null_pct: u8,
+    pub distinct_ratio_pct: u8,
+    /// Populated ONLY for `Categorical` values occurring `>= k_anonymity_threshold` times.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_categories: Vec<String>,
+    /// Coarsened lower bound for numeric columns (suppressed if non-null count < k).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coarse_min: Option<f64>,
+    /// Coarsened upper bound for numeric columns (suppressed if non-null count < k).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coarse_max: Option<f64>,
+    /// Coarsened max character length bucket for `FreeText` columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_max_len: Option<usize>,
+}
+
+/// Frosted schema metadata safe to inspect in the Airlock Byte Inspector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableProfile {
+    pub table_name: String,
+    pub row_count_bucket: String,
+    pub k_anonymity_threshold: usize,
+    pub columns: Vec<ColumnProfile>,
+}
+
+impl TableProfile {
+    /// Returns true if any column header triggered an `SG-005` PII warning.
+    #[must_use]
+    pub fn has_header_warnings(&self) -> bool {
+        self.columns.iter().any(|c| c.header_warning)
+    }
+
+    /// Returns names of columns whose headers look suspicious (`SG-005`).
+    #[must_use]
+    pub fn flagged_headers(&self) -> Vec<&str> {
+        self.columns
+            .iter()
+            .filter(|c| c.header_warning)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+}
+
+/// Complete `smokeglass-envelope-v1` document (`docs/SPEC.md` §1) — constructed ONLY from a
+/// frosted `TableProfile` and a `SyntheticTable` (never from `RawTable`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrostedEnvelope {
+    pub schema: String,
+    pub table_name: String,
+    pub row_count_bucket: String,
+    pub k_anonymity_threshold: usize,
+    pub columns: Vec<ColumnProfile>,
+    pub synthetic_rows: Vec<SyntheticRow>,
+}
+
+impl FrostedEnvelope {
+    /// Assemble a `smokeglass-envelope-v1` strictly from frosted schema metadata and synthetic rows.
+    #[must_use]
+    pub fn from_profile(profile: &TableProfile, synthetic: &SyntheticTable) -> Self {
+        Self {
+            schema: ENVELOPE_SCHEMA.to_owned(),
+            table_name: profile.table_name.clone(),
+            row_count_bucket: profile.row_count_bucket.clone(),
+            k_anonymity_threshold: profile.k_anonymity_threshold,
+            columns: profile.columns.clone(),
+            synthetic_rows: synthetic.rows.clone(),
+        }
+    }
+
+    /// Serialize this envelope to compact `smokeglass-envelope-v1` JSON.
+    pub fn to_json_compact(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serialize this envelope to pretty-printed `smokeglass-envelope-v1` JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Schema-only join hint inferred strictly from `&[TableProfile]` (never raw cell values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinHint {
+    pub left_table: String,
+    pub left_column: String,
+    pub right_table: String,
+    pub right_column: String,
+    pub reason: String,
+}
+
+/// Multi-table frosted envelope (`smokeglass-workspace-envelope-v1`) carrying multiple frosted
+/// table envelopes plus schema-only `join_hints` for offline multi-table joins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceEnvelope {
+    pub schema: String,
+    pub tables: Vec<FrostedEnvelope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub join_hints: Vec<JoinHint>,
+}
+
+impl WorkspaceEnvelope {
+    /// Assemble a multi-table frosted envelope strictly from frosted `TableProfile` +
+    /// `SyntheticTable` pairs (never `RawTable`).
+    #[must_use]
+    pub fn from_profiles(items: &[(&TableProfile, &SyntheticTable)]) -> Self {
+        let profiles: Vec<&TableProfile> = items.iter().map(|(p, _)| *p).collect();
+        let tables: Vec<FrostedEnvelope> = items
+            .iter()
+            .map(|(p, s)| FrostedEnvelope::from_profile(p, s))
+            .collect();
+        let join_hints = infer_join_hints(&profiles);
+        Self {
+            schema: WORKSPACE_ENVELOPE_SCHEMA.to_owned(),
+            tables,
+            join_hints,
+        }
+    }
+
+    /// Serialize this workspace envelope to compact JSON.
+    pub fn to_json_compact(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serialize this workspace envelope to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Infer likely join keys purely from column names and inferred types across frosted profiles
+/// (zero raw cell inspection).
+#[must_use]
+pub fn infer_join_hints(profiles: &[&TableProfile]) -> Vec<JoinHint> {
+    const NON_JOIN_GENERIC: [&str; 12] = [
+        "notes",
+        "note",
+        "status",
+        "type",
+        "amount",
+        "description",
+        "comments",
+        "comment",
+        "created_at",
+        "updated_at",
+        "date",
+        "name",
+    ];
+
+    let mut hints = Vec::new();
+    for i in 0..profiles.len() {
+        for j in (i + 1)..profiles.len() {
+            let left = profiles[i];
+            let right = profiles[j];
+            let left_stem = table_key_stem(&left.table_name);
+            let right_stem = table_key_stem(&right.table_name);
+
+            for lc in &left.columns {
+                let lc_norm = lc.name.to_ascii_lowercase();
+                for rc in &right.columns {
+                    let rc_norm = rc.name.to_ascii_lowercase();
+                    if !types_join_compatible(lc.inferred_type, rc.inferred_type) {
+                        continue;
+                    }
+                    if lc_norm == rc_norm {
+                        if NON_JOIN_GENERIC.contains(&lc_norm.as_str()) {
+                            continue;
+                        }
+                        if lc_norm == "id"
+                            || lc_norm.ends_with("_id")
+                            || lc_norm.ends_with("_key")
+                            || lc_norm.ends_with("_code")
+                            || lc.inferred_type == ColumnType::Categorical
+                        {
+                            hints.push(JoinHint {
+                                left_table: left.table_name.clone(),
+                                left_column: lc.name.clone(),
+                                right_table: right.table_name.clone(),
+                                right_column: rc.name.clone(),
+                                reason: "matching_column_name".to_owned(),
+                            });
+                        }
+                    } else if lc_norm == "id" && matches_fk_for_stem(&rc_norm, &left_stem) {
+                        hints.push(JoinHint {
+                            left_table: left.table_name.clone(),
+                            left_column: lc.name.clone(),
+                            right_table: right.table_name.clone(),
+                            right_column: rc.name.clone(),
+                            reason: "primary_to_foreign_key".to_owned(),
+                        });
+                    } else if rc_norm == "id" && matches_fk_for_stem(&lc_norm, &right_stem) {
+                        hints.push(JoinHint {
+                            left_table: left.table_name.clone(),
+                            left_column: lc.name.clone(),
+                            right_table: right.table_name.clone(),
+                            right_column: rc.name.clone(),
+                            reason: "foreign_to_primary_key".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    hints
+}
+
+fn types_join_compatible(a: ColumnType, b: ColumnType) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (ColumnType::IdentifierRedacted, ColumnType::Integer)
+            | (ColumnType::Integer, ColumnType::IdentifierRedacted)
+            | (ColumnType::IdentifierRedacted, ColumnType::Categorical)
+            | (ColumnType::Categorical, ColumnType::IdentifierRedacted)
+            | (ColumnType::FreeText, ColumnType::Categorical)
+            | (ColumnType::Categorical, ColumnType::FreeText)
+            | (ColumnType::FreeText, ColumnType::IdentifierRedacted)
+            | (ColumnType::IdentifierRedacted, ColumnType::FreeText)
+    )
+}
+
+fn table_key_stem(table_name: &str) -> String {
+    let base = table_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(table_name)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(table_name);
+    let no_ext = base.split('.').next().unwrap_or(base);
+    no_ext.to_ascii_lowercase()
+}
+
+fn matches_fk_for_stem(col_lower: &str, stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    if col_lower == format!("{stem}_id") {
+        return true;
+    }
+    if let Some(singular) = stem.strip_suffix('s')
+        && !singular.is_empty()
+        && col_lower == format!("{singular}_id")
+    {
+        return true;
+    }
+    false
+}
+
+/// Minimal RFC 4180 CSV parser supporting quoted fields, escaped `""`, and LF/CRLF line endings.
+pub fn parse_csv(input: &str) -> Result<RawTable, ProfileError> {
+    parse_delimited(input, ',')
+}
+
+/// Parse tab-separated values (TSV) with quoted-field support and header sanitization.
+pub fn parse_tsv(input: &str) -> Result<RawTable, ProfileError> {
+    parse_delimited(input, '\t')
+}
+
+/// Parse a delimited text table (CSV, TSV, etc.) supporting quoted fields, escaped `""`,
+/// UTF-8 BOM stripping, and LF/CRLF line endings.
+pub fn parse_delimited(input: &str, delimiter: char) -> Result<RawTable, ProfileError> {
+    let trimmed = input.trim_start_matches('\u{feff}');
+    if trimmed.trim().is_empty() {
+        return Err(ProfileError::EmptyInput);
+    }
+
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut line_num = 1usize;
+
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                if ch == '\n' {
+                    line_num += 1;
+                }
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delimiter {
+            row.push(std::mem::take(&mut field));
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            records.push(std::mem::take(&mut row));
+            line_num += 1;
+        } else if ch == '\n' {
+            row.push(std::mem::take(&mut field));
+            records.push(std::mem::take(&mut row));
+            line_num += 1;
+        } else {
+            field.push(ch);
+        }
+    }
+
+    if in_quotes {
+        return Err(ProfileError::UnterminatedQuote { line: line_num });
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        records.push(row);
+    }
+
+    let mut iter = records
+        .into_iter()
+        .filter(|r| !(r.len() == 1 && r[0].is_empty()));
+    let Some(raw_headers) = iter.next() else {
+        return Err(ProfileError::EmptyHeaderRow);
+    };
+    let raw_rows: Vec<Vec<String>> = iter.collect();
+    RawTable::from_parts(raw_headers, raw_rows)
+}
+
+/// Build a frosted `TableProfile` from `table` obeying k-anonymity and coarse-bound suppression.
+#[must_use]
+pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig) -> TableProfile {
+    let row_count = table.rows.len();
+    let k = config.k_anonymity_threshold.max(1);
+    let mut columns = Vec::with_capacity(table.headers.len());
+
+    for (col_idx, header) in table.headers.iter().enumerate() {
+        let mut non_empty: Vec<&str> = Vec::new();
+        for row in &table.rows {
+            if let Some(cell) = row.get(col_idx) {
+                let s = cell.trim();
+                if !s.is_empty() {
+                    non_empty.push(s);
+                }
+            }
+        }
+
+        let null_count = row_count.saturating_sub(non_empty.len());
+        let null_pct = (null_count * 100)
+            .checked_div(row_count)
+            .map_or(0, |v| u8::try_from(v).unwrap_or(100));
+
+        let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
+        for &val in &non_empty {
+            *freq.entry(val).or_insert(0) += 1;
+        }
+        let distinct = freq.len();
+        let distinct_ratio_pct = (distinct * 100)
+            .checked_div(non_empty.len())
+            .map_or(0, |v| u8::try_from(v).unwrap_or(100));
+
+        let header_warning = looks_like_pii(header);
+        let name_suggests_id = header_suggests_identifier(header);
+
+        let inferred_type = infer_column_type(
+            &non_empty,
+            &freq,
+            distinct_ratio_pct,
+            name_suggests_id,
+            k,
+            config.max_categories,
+        );
+
+        let mut allowed_categories = Vec::new();
+        let mut coarse_min = None;
+        let mut coarse_max = None;
+        let mut approx_max_len = None;
+
+        match inferred_type {
+            ColumnType::Integer | ColumnType::Float => {
+                if non_empty.len() >= k {
+                    let mut min_v = f64::INFINITY;
+                    let mut max_v = f64::NEG_INFINITY;
+                    for &s in &non_empty {
+                        if let Ok(v) = s.parse::<f64>()
+                            && v.is_finite()
+                        {
+                            if v < min_v {
+                                min_v = v;
+                            }
+                            if v > max_v {
+                                max_v = v;
+                            }
+                        }
+                    }
+                    if min_v.is_finite()
+                        && max_v.is_finite()
+                        && let (Some(cmin), Some(cmax)) =
+                            (coarsen_bound(min_v, false), coarsen_bound(max_v, true))
+                    {
+                        coarse_min = Some(cmin);
+                        coarse_max = Some(cmax);
+                    }
+                }
+            }
+            ColumnType::Categorical => {
+                for (&label, &count) in &freq {
+                    if count >= k && !looks_like_pii(label) {
+                        allowed_categories.push(label.to_owned());
+                    }
+                }
+            }
+            ColumnType::FreeText => {
+                let max_len = non_empty
+                    .iter()
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                approx_max_len = Some(coarsen_len_bucket(max_len));
+            }
+            ColumnType::Boolean | ColumnType::Date | ColumnType::IdentifierRedacted => {}
+        }
+
+        columns.push(ColumnProfile {
+            name: header.clone(),
+            header_warning,
+            inferred_type,
+            null_pct,
+            distinct_ratio_pct,
+            allowed_categories,
+            coarse_min,
+            coarse_max,
+            approx_max_len,
+        });
+    }
+
+    TableProfile {
+        table_name: table_name.to_owned(),
+        row_count_bucket: bucket_row_count(row_count),
+        k_anonymity_threshold: k,
+        columns,
+    }
+}
+
+/// Emit a deterministic compact `smokeglass-envelope-v1` JSON string from `TableProfile` +
+/// string synthetic rows (convenience wrapper over `FrostedEnvelope` + `serde_json`).
+#[must_use]
+pub fn render_envelope_json(profile: &TableProfile, synthetic_rows: &[Vec<String>]) -> String {
+    let rows = synthetic_rows
+        .iter()
+        .map(|row| SyntheticRow {
+            cells: profile
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(c_idx, col)| {
+                    let val = row.get(c_idx).map_or("", String::as_str);
+                    (col.name.clone(), SyntheticValue::Text(val.to_owned()))
+                })
+                .collect(),
+        })
+        .collect();
+    let synth_table = SyntheticTable { seed: 0, rows };
+    let envelope = FrostedEnvelope::from_profile(profile, &synth_table);
+    envelope.to_json_compact().unwrap_or_else(|_| {
+        "{\"schema\":\"smokeglass-envelope-v1\",\"error\":\"serialize\"}".into()
+    })
+}
+
+/// Return the set of all k-anonymous allowed categories across the profiled table.
+#[must_use]
+pub fn allowed_category_set(profile: &TableProfile) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for col in &profile.columns {
+        for cat in &col.allowed_categories {
+            set.insert(cat.to_ascii_lowercase());
+        }
+    }
+    set
+}
+
+fn infer_column_type(
+    non_empty: &[&str],
+    freq: &BTreeMap<&str, usize>,
+    distinct_ratio_pct: u8,
+    name_suggests_id: bool,
+    k: usize,
+    max_categories: usize,
+) -> ColumnType {
+    if non_empty.is_empty() {
+        return ColumnType::FreeText;
+    }
+
+    if name_suggests_id {
+        return ColumnType::IdentifierRedacted;
+    }
+
+    if non_empty.iter().all(|s| is_boolean_literal(s)) {
+        return ColumnType::Boolean;
+    }
+    let has_padded_code = non_empty.iter().any(|s| has_leading_zero_code(s));
+    if !has_padded_code && non_empty.iter().all(|s| s.parse::<i64>().is_ok()) {
+        // Long high-uniqueness numeric identifiers (like account numbers) stay redacted.
+        if non_empty.len() >= 5
+            && distinct_ratio_pct >= 90
+            && non_empty.iter().any(|s| s.len() >= 9)
+        {
+            return ColumnType::IdentifierRedacted;
+        }
+        return ColumnType::Integer;
+    }
+    if !has_padded_code
+        && non_empty
+            .iter()
+            .all(|s| s.parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        return ColumnType::Float;
+    }
+    if non_empty.iter().all(|s| is_iso_date(s)) {
+        return ColumnType::Date;
+    }
+
+    if non_empty.len() >= 5 && distinct_ratio_pct >= 85 {
+        return ColumnType::IdentifierRedacted;
+    }
+
+    if non_empty.iter().any(|s| looks_like_pii(s)) {
+        return ColumnType::IdentifierRedacted;
+    }
+
+    let has_k_category = freq.values().any(|&c| c >= k);
+    if freq.len() <= max_categories && has_k_category {
+        return ColumnType::Categorical;
+    }
+
+    ColumnType::FreeText
+}
+
+fn has_leading_zero_code(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    digits.len() > 1 && digits.starts_with('0') && digits.as_bytes()[1].is_ascii_digit()
+}
+
+fn sanitize_header(raw: &str, idx: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        format!("col_{idx}")
+    } else {
+        cleaned
+    }
+}
+
+fn header_suggests_identifier(header: &str) -> bool {
+    let lower = header.to_ascii_lowercase();
+    for needle in [
+        "ssn",
+        "social_security",
+        "socialsecurity",
+        "email",
+        "phone",
+        "mobile",
+        "passport",
+        "iban",
+        "routing",
+        "account_num",
+        "bank_account",
+        "credit_card",
+        "creditcard",
+        "card_number",
+        "tax_id",
+        "full_name",
+        "fullname",
+        "first_name",
+        "firstname",
+        "last_name",
+        "lastname",
+        "username",
+        "surname",
+        "address",
+        "birth_date",
+        "date_of_birth",
+        "customer_name",
+        "patient_name",
+        "employee_name",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    lower == "id" || lower.ends_with("_id") || lower == "name" || lower == "dob"
+}
+
+fn looks_like_pii(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    // Email-like pattern
+    if let Some(at) = s.find('@')
+        && at > 0
+        && s[at + 1..].contains('.')
+    {
+        return true;
+    }
+    // US SSN pattern: ddd-dd-dddd
+    if bytes.len() == 11
+        && bytes[3] == b'-'
+        && bytes[6] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 3 || i == 6 || b.is_ascii_digit())
+    {
+        return true;
+    }
+    // 9+ consecutive ASCII digits (account / phone / SSN / CC)
+    let mut digit_run = 0usize;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 9 {
+                return true;
+            }
+        } else {
+            digit_run = 0;
+        }
+    }
+    false
+}
+
+fn is_boolean_literal(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "false" | "yes" | "no" | "0" | "1"
+    )
+}
+
+/// Strict ISO 8601 date / timestamp matcher (`YYYY-MM-DD` or `YYYY-MM-DD[T ]HH:MM(:SS(.fff)?)?(Z|±HH:?MM)?`)
+/// rejecting impossible months/days or trailing free-text notes.
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 10 {
+        return false;
+    }
+    if !(b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let month = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let day = (b[8] - b'0') * 10 + (b[9] - b'0');
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    // Optional time portion: `[Tt ]HH:MM(:SS(.digits)?)?(Z|z|[+-]HH:?MM)?`
+    if !matches!(b[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    let rest = &b[11..];
+    if rest.len() < 5
+        || !rest[0..2].iter().all(u8::is_ascii_digit)
+        || rest[2] != b':'
+        || !rest[3..5].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let hour = (rest[0] - b'0') * 10 + (rest[1] - b'0');
+    let minute = (rest[3] - b'0') * 10 + (rest[4] - b'0');
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+    let mut idx = 5usize;
+    if idx < rest.len() && rest[idx] == b':' {
+        if rest.len() < idx + 3 || !rest[idx + 1..idx + 3].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let sec = (rest[idx + 1] - b'0') * 10 + (rest[idx + 2] - b'0');
+        if sec > 60 {
+            return false;
+        }
+        idx += 3;
+        if idx < rest.len() && rest[idx] == b'.' {
+            idx += 1;
+            let frac_start = idx;
+            while idx < rest.len() && rest[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == frac_start {
+                return false;
+            }
+        }
+    }
+    if idx == rest.len() {
+        return true;
+    }
+    let tz = &rest[idx..];
+    match tz {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] | [b'+' | b'-', h1, h2, m1, m2]
+            if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) =>
+        {
+            let th = (*h1 - b'0') * 10 + (*h2 - b'0');
+            let tm = (*m1 - b'0') * 10 + (*m2 - b'0');
+            th <= 23 && tm <= 59
+        }
+        _ => false,
+    }
+}
+
+/// Coarsen numeric bounds to clean order-of-magnitude buckets (`1, 2, 5 * 10^n`) so exact
+/// individual outliers (e.g. a single executive salary) are never exposed verbatim (`SG-004`).
+/// Returns `None` if coarsening would overflow finite `f64` range.
+fn coarsen_bound(value: f64, round_up: bool) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return Some(0.0);
+    }
+    let abs = value.abs();
+    let mag = 10f64.powf(abs.log10().floor());
+    let step = if abs >= 100.0 { mag / 2.0 } else { mag };
+    if step <= 0.0 || !step.is_finite() {
+        return None;
+    }
+    let res = if round_up {
+        (value / step).ceil() * step
+    } else {
+        (value / step).floor() * step
+    };
+    if !res.is_finite() {
+        None
+    } else if res == 0.0 {
+        Some(0.0)
+    } else {
+        Some(res)
+    }
+}
+
+fn coarsen_len_bucket(len: usize) -> usize {
+    match len {
+        0 => 0,
+        1..=16 => 16,
+        17..=64 => 64,
+        65..=256 => 256,
+        257..=1024 => 1024,
+        _ => 4096,
+    }
+}
+
+fn bucket_row_count(count: usize) -> String {
+    match count {
+        0..=9 => "<10".to_owned(),
+        10..=99 => "10..100".to_owned(),
+        100..=999 => "100..1000".to_owned(),
+        1000..=9999 => "1000..10000".to_owned(),
+        _ => "10000+".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::generate_synthetic_table;
+
+    const SAMPLE_CSV: &str = "\
+employee_id,department,salary_usd,notes
+E-001,Engineering,124500.00,Met Alice Smith
+E-002,Engineering,131200.00,Met Bob Jones
+E-003,Engineering,119800.00,Reviewed Q1
+E-004,Engineering,142000.00,Reviewed Q2
+E-005,Engineering,128400.00,Reviewed Q3
+E-006,Executive_Secret_MA,1428912.50,Confidential acquisition
+";
+
+    #[test]
+    fn rare_category_and_exact_outlier_are_suppressed_negative_control() -> Result<(), String> {
+        let table = parse_csv(SAMPLE_CSV).map_err(|e| e.to_string())?;
+        let profile = profile_table("payroll.csv", &table, &ProfileConfig::default());
+
+        assert_eq!(
+            profile.columns[0].inferred_type,
+            ColumnType::IdentifierRedacted
+        );
+        assert_eq!(profile.columns[1].inferred_type, ColumnType::Categorical);
+        assert_eq!(
+            profile.columns[1].allowed_categories,
+            vec!["Engineering".to_owned()]
+        );
+        // Rare category occurring once MUST be suppressed (k=5)!
+        assert!(
+            !profile.columns[1]
+                .allowed_categories
+                .iter()
+                .any(|c| c.contains("Secret"))
+        );
+
+        // Exact CEO salary 1428912.50 MUST be coarsened (never emitted verbatim)!
+        let cmax = profile.columns[2]
+            .coarse_max
+            .ok_or_else(|| "expected coarse_max for salary_usd".to_owned())?;
+        assert!(cmax >= 1_428_912.50);
+        assert!((cmax - 1_428_912.50).abs() > 10_000.0);
+
+        let synth = generate_synthetic_table(&profile, 3, 42);
+        let envelope = FrostedEnvelope::from_profile(&profile, &synth);
+        let json = envelope.to_json_pretty().map_err(|e| e.to_string())?;
+        assert!(!json.contains("Executive_Secret_MA"));
+        assert!(!json.contains("1428912"));
+        assert!(!json.contains("Alice Smith"));
+        assert!(!json.contains("Confidential acquisition"));
+
+        // Verify serde round-trip preserves schema and typed synthetic cells.
+        let decoded: FrostedEnvelope = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        assert_eq!(decoded.schema, ENVELOPE_SCHEMA);
+        assert_eq!(decoded.synthetic_rows.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn tsv_parsing_and_header_sanitization_work_cleanly() -> Result<(), String> {
+        let tsv = "alice@secret.com\tdept\tamount\n1\tSales\t10.5\n2\tSales\t20.0\n";
+        let raw = parse_tsv(tsv).map_err(|e| e.to_string())?;
+        assert_eq!(raw.headers, vec!["alice@secret.com", "dept", "amount"]);
+        assert_eq!(raw.rows.len(), 2);
+
+        let profile = profile_table("ledger.tsv", &raw, &ProfileConfig::default());
+        assert!(profile.has_header_warnings());
+        assert_eq!(profile.flagged_headers(), vec!["alice@secret.com"]);
+
+        // Leading-zero postal/account codes must not be profiled as integers.
+        let zips = parse_csv("postal,qty\n02138,10\n00501,20\n07030,30\n06511,40\n01234,50\n")
+            .map_err(|e| e.to_string())?;
+        let zip_profile = profile_table("zips.csv", &zips, &ProfileConfig::default());
+        assert_ne!(zip_profile.columns[0].inferred_type, ColumnType::Integer);
+        assert_ne!(zip_profile.columns[0].inferred_type, ColumnType::Float);
+        assert_eq!(zip_profile.columns[1].inferred_type, ColumnType::Integer);
+        Ok(())
+    }
+
+    #[test]
+    fn iso_date_rejects_invalid_calendar_and_trailing_free_text() {
+        assert!(is_iso_date("2025-03-14"));
+        assert!(is_iso_date("2025-03-14T12:30:45Z"));
+        assert!(is_iso_date("2025-03-14 09:15:00.123-05:00"));
+        assert!(!is_iso_date("2025-13-01"));
+        assert!(!is_iso_date("2025-00-10"));
+        assert!(!is_iso_date("2025-01-32"));
+        assert!(!is_iso_date("2025-01-01 Alice Henderson"));
+        assert!(!is_iso_date("2025-01-01-ACCT-99123"));
+    }
+
+    #[test]
+    fn ragged_rows_pii_categorical_and_huge_floats_are_handled_safely() -> Result<(), String> {
+        // 1. Ragged extra column beyond headers MUST NOT be dropped (so AirlockGate sees it!).
+        let ragged = "id,dept\n1,Eng,TOP_SECRET_EXTRA_COL\n";
+        let raw = parse_csv(ragged).map_err(|e| e.to_string())?;
+        assert_eq!(raw.headers, vec!["id", "dept", "col_2"]);
+        assert_eq!(raw.rows[0][2], "TOP_SECRET_EXTRA_COL");
+
+        // 2. Column containing ANY PII value MUST NOT be classified as Categorical (`SPEC.md` §2.1).
+        let mixed_pii = "\
+tag
+ok
+ok
+ok
+ok
+ok
+123-45-6789
+";
+        let pii_raw = parse_csv(mixed_pii).map_err(|e| e.to_string())?;
+        let pii_profile = profile_table("tags.csv", &pii_raw, &ProfileConfig::default());
+        assert_eq!(
+            pii_profile.columns[0].inferred_type,
+            ColumnType::IdentifierRedacted
+        );
+        assert!(pii_profile.columns[0].allowed_categories.is_empty());
+
+        // 3. Extreme float near f64::MAX must never serialize as Infinity.
+        assert_eq!(coarsen_bound(1.7e308, true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_envelope_infers_schema_only_join_hints_with_zero_raw_cells() -> Result<(), String>
+    {
+        let emp_csv = "\
+employee_id,department_id,salary
+E-1,10,100000
+E-2,10,110000
+E-3,10,120000
+E-4,10,130000
+E-5,10,140000
+";
+        let dept_csv = "\
+id,budget_code
+10,SECRET_BUDGET_ALPHA
+20,SECRET_BUDGET_BETA
+";
+        let emp_raw = parse_csv(emp_csv).map_err(|e| e.to_string())?;
+        let dept_raw = parse_csv(dept_csv).map_err(|e| e.to_string())?;
+        let emp_prof = profile_table("employees.csv", &emp_raw, &ProfileConfig::default());
+        let dept_prof = profile_table("departments.csv", &dept_raw, &ProfileConfig::default());
+        let emp_synth = generate_synthetic_table(&emp_prof, 2, 1);
+        let dept_synth = generate_synthetic_table(&dept_prof, 2, 2);
+
+        let ws =
+            WorkspaceEnvelope::from_profiles(&[(&emp_prof, &emp_synth), (&dept_prof, &dept_synth)]);
+        assert_eq!(ws.schema, WORKSPACE_ENVELOPE_SCHEMA);
+        assert_eq!(ws.tables.len(), 2);
+        assert_eq!(ws.join_hints.len(), 1);
+        assert_eq!(ws.join_hints[0].left_column, "department_id");
+        assert_eq!(ws.join_hints[0].right_column, "id");
+
+        let json = ws.to_json_pretty().map_err(|e| e.to_string())?;
+        assert!(!json.contains("SECRET_BUDGET_ALPHA"));
+        assert!(!json.contains("SECRET_BUDGET_BETA"));
+
+        let gate = crate::airlock::AirlockGate::from_tables(
+            &[(&emp_raw, &emp_prof), (&dept_raw, &dept_prof)],
+            &crate::airlock::AirlockConfig::default(),
+        );
+        assert_eq!(
+            gate.inspect_outbound(&json),
+            crate::airlock::EgressVerdict::Allow
+        );
+        assert!(matches!(
+            gate.inspect_outbound("leak SECRET_BUDGET_ALPHA"),
+            crate::airlock::EgressVerdict::Block(_)
+        ));
+        Ok(())
+    }
+}

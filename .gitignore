@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+*.swp
+.DS_Store
+node_modules/
+dist/
+*.csv
+*.xlsx
+*.sqlite
+*.db
+*.pdf
+*.spindle
+egress.ndjson
+!fixtures/*.csv

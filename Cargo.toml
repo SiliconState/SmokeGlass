@@ -1,0 +1,20 @@
+[workspace]
+members = ["core", "cli", "wasm"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/SiliconState/smokeglass"
+homepage = "https://github.com/SiliconState/smokeglass"
+rust-version = "1.89"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none';"
+  />
+  <title>Smokeglass — Blindfolded Local AI (Zero-Server WASM Workbench)</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">SG</div>
+      <div>
+        <h1>Smokeglass</h1>
+        <p class="subtitle">Blindfolded Local AI · Rust WASM Airlock · Offline SQL Worker</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="wasm-status" class="pill pill-warn">Loading Rust WASM…</span>
+      <span id="worker-status" class="pill pill-neutral">Worker Idle</span>
+      <span id="token-status" class="pill pill-neutral">0 private tokens indexed</span>
+      <span id="egress-status" class="pill pill-neutral">0 outbound bytes sent</span>
+    </div>
+  </header>
+
+  <main class="workspace-grid">
+    <!-- PANE 1: Local Private Data -->
+    <section class="panel" aria-labelledby="pane-local-title">
+      <div class="panel-header">
+        <h2 id="pane-local-title">1. Local Private Files</h2>
+        <span class="tag">Stays in Browser RAM</span>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop CSV or TSV files here">
+        <input id="file-input" type="file" accept=".csv,.tsv,.tab,.txt" multiple hidden />
+        <p class="drop-title">Drop 1 or more <code>.csv</code> / <code>.tsv</code> files here</p>
+        <p class="drop-hint">Multi-file drops automatically enable multi-table SQL joins and schema-only join hints.</p>
+        <div class="drop-actions">
+          <button id="browse-btn" type="button" class="btn btn-primary">Choose Local File(s)</button>
+          <button id="sample-btn" type="button" class="btn">Load 2-Table Synthetic Demo</button>
+          <button id="clear-btn" type="button" class="btn btn-ghost">Clear</button>
+        </div>
+      </div>
+
+      <div id="table-list" class="table-list" aria-live="polite">
+        <p class="empty-note">No files loaded yet. Your private rows never leave this browser tab.</p>
+      </div>
+
+      <div id="header-warning" class="alert alert-warn hidden" role="alert"></div>
+
+      <div class="controls-grid">
+        <label class="field">
+          <span>k-anonymity threshold</span>
+          <input id="opt-k" type="number" min="1" max="1000" value="5" />
+        </label>
+        <label class="field">
+          <span>Synthetic rows</span>
+          <input id="opt-rows" type="number" min="0" max="50" value="5" />
+        </label>
+        <label class="field">
+          <span>Seed</span>
+          <input id="opt-seed" type="number" min="0" value="42" />
+        </label>
+        <label class="field field-check">
+          <input id="opt-strict" type="checkbox" />
+          <span>Strict Airlock (min 3 chars)</span>
+        </label>
+      </div>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>Frosted Envelope (<code id="envelope-schema-label">smokeglass-envelope-v1</code>)</h3>
+          <button id="copy-envelope-btn" type="button" class="btn btn-sm">Copy JSON</button>
+        </div>
+        <pre id="envelope-preview" class="code-box">Load a CSV or click "Load 2-Table Synthetic Demo" to inspect the frosted schema envelope.</pre>
+      </div>
+    </section>
+
+    <!-- PANE 2: Live Airlock Byte Inspector & BYOK LLM -->
+    <section class="panel" aria-labelledby="pane-airlock-title">
+      <div class="panel-header">
+        <h2 id="pane-airlock-title">2. Airlock Byte Inspector</h2>
+        <span class="tag tag-accent">Compiled Rust Core</span>
+      </div>
+
+      <div id="airlock-meter" class="airlock-meter meter-idle" role="status" aria-live="polite">
+        <div class="meter-dot" aria-hidden="true"></div>
+        <div class="meter-body">
+          <strong id="meter-title">AIRLOCK STANDBY</strong>
+          <span id="meter-detail">Load local data to index private tokens and inspect outbound bytes in real time.</span>
+        </div>
+      </div>
+
+      <div id="leak-details" class="leak-details hidden"></div>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>Analysis Prompt (Sent Blindfolded)</h3>
+        </div>
+        <textarea id="question-input" rows="2" class="text-input" placeholder="e.g., Join orders with departments and compute total revenue and order count by department, ordered descending.">Join orders with departments and summarize total revenue, average order size, and order count by department, ordered by total revenue descending.</textarea>
+      </div>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>Live Outbound Payload Inspector</h3>
+          <div class="btn-row">
+            <button id="reset-payload-btn" type="button" class="btn btn-sm">Rebuild Prompt</button>
+            <button id="inject-leak-btn" type="button" class="btn btn-sm btn-danger-outline">Test Leak Block</button>
+          </div>
+        </div>
+        <p class="micro-note">
+          Every character below is scanned live by <code>smokeglass.wasm</code> across raw, JSON-escaped, hex, Base64, and URL-encoded forms. Try pasting a private cell to watch the Airlock turn red.
+        </p>
+        <textarea id="outbound-payload" rows="9" class="code-input" spellcheck="false" placeholder="Exact outbound prompt payload appears here..."></textarea>
+        <div class="payload-meta">
+          <span id="payload-bytes">0 bytes</span>
+          <span id="payload-sha">SHA-256: —</span>
+        </div>
+      </div>
+
+      <details class="byok-box">
+        <summary>Optional Cloud LLM (BYOK — API key stays in RAM only, never saved)</summary>
+        <div class="byok-grid">
+          <label class="field">
+            <span>Provider</span>
+            <select id="llm-provider">
+              <option value="openai">OpenAI (Chat Completions)</option>
+              <option value="anthropic">Anthropic (Messages)</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="custom">Custom OpenAI-Compatible</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="llm-model" type="text" value="gpt-4.1" />
+          </label>
+          <label class="field field-wide">
+            <span>Endpoint URL</span>
+            <input id="llm-endpoint" type="url" value="https://api.openai.com/v1/chat/completions" />
+          </label>
+          <label class="field field-wide">
+            <span>API Key (RAM only)</span>
+            <input id="llm-apikey" type="password" autocomplete="off" placeholder="sk-... (optional; SQL workbench also works 100% offline)" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="send-llm-btn" type="button" class="btn btn-primary" disabled>Approve &amp; Send Inspected Bytes</button>
+          <button id="dry-run-log-btn" type="button" class="btn">Dry-Run Audit Log</button>
+        </div>
+        <p id="llm-status" class="micro-note"></p>
+      </details>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>Egress Audit Log (<code>smokeglass-egress-log-v1</code>)</h3>
+          <button id="download-egress-btn" type="button" class="btn btn-sm">Download .ndjson</button>
+        </div>
+        <pre id="egress-log-box" class="code-box code-box-sm">No outbound inspections recorded yet.</pre>
+      </div>
+    </section>
+
+    <!-- PANE 3: Offline SQL Worker, Chart & Exports -->
+    <section class="panel" aria-labelledby="pane-offline-title">
+      <div class="panel-header">
+        <h2 id="pane-offline-title">3. Offline SQL Sandbox &amp; Export</h2>
+        <span class="tag tag-ok">Network Disabled</span>
+      </div>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>SQL Analysis Script (Runs Locally Against Real Rows)</h3>
+          <div class="btn-row">
+            <button id="probe-worker-btn" type="button" class="btn btn-sm">Verify Net Lockdown</button>
+            <button id="run-sql-btn" type="button" class="btn btn-primary btn-sm">Run Offline</button>
+          </div>
+        </div>
+        <textarea id="sql-editor" rows="7" class="code-input" spellcheck="false" placeholder="SELECT ... FROM ..."></textarea>
+        <p id="worker-probe-msg" class="micro-note"></p>
+      </div>
+
+      <div id="sql-error-box" class="alert alert-danger hidden" role="alert">
+        <div class="error-head">
+          <strong>Offline Execution Error (Scrubbed by Rust WASM Airlock)</strong>
+          <button id="repair-llm-btn" type="button" class="btn btn-sm">Scrub &amp; Repair (<span id="repair-counter">0/2</span>)</button>
+        </div>
+        <pre id="scrubbed-error-text" class="code-box code-box-sm"></pre>
+      </div>
+
+      <div class="subpanel">
+        <div class="subpanel-head">
+          <h3>Local Chart &amp; Results Preview</h3>
+          <span id="result-meta" class="micro-note">Not executed yet</span>
+        </div>
+        <div id="chart-container" class="chart-box">
+          <p class="empty-note">Run a query offline to visualize numeric results locally.</p>
+        </div>
+        <div id="result-table-wrap" class="table-wrap"></div>
+      </div>
+
+      <div class="export-bar">
+        <button id="export-csv-btn" type="button" class="btn" disabled>Download CSV</button>
+        <button id="export-html-btn" type="button" class="btn btn-primary" disabled>Export Offline HTML Dashboard</button>
+        <button id="export-spindle-btn" type="button" class="btn" disabled>Export .spindle Bundle</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Smokeglass · Zero-Server Static Browser Edition · MIT Licensed · 0 Private Rows Ever Leave Your Machine</span>
+  </footer>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

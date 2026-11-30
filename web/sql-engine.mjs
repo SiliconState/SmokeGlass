@@ -1,0 +1,1363 @@
+/**
+ * Zero-dependency, strictly read-only analytical SQL engine for Smokeglass Browser Edition.
+ *
+ * Executes purely on in-memory parsed tables inside the offline Web Worker (`offline-worker.mjs`).
+ * Never uses `eval()` or `new Function()`, never mutates inputs, and never touches the network.
+ *
+ * Supported SQL subset:
+ *   SELECT [DISTINCT] <expr [AS alias]>, ...
+ *   FROM <table> [[AS] <alias>]
+ *   [INNER | LEFT [OUTER]] JOIN <table2> [[AS] <alias2>] ON <expr>
+ *   [WHERE <expr>]
+ *   [GROUP BY <expr>, ...]
+ *   [HAVING <expr>]
+ *   [ORDER BY <expr> [ASC|DESC], ...]
+ *   [LIMIT <n> [OFFSET <m>]]
+ *
+ * Supported expressions:
+ *   - Column refs (`col`, `alias.col`), `*`, `alias.*`
+ *   - Literals (numbers, `'strings'`, `NULL`, `TRUE`, `FALSE`)
+ *   - Operators (`+`, `-`, `*`, `/`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`,
+ *                `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] LIKE`)
+ *   - Aggregates (`COUNT(*)`, `COUNT([DISTINCT] x)`, `SUM(x)`, `AVG(x)`, `MIN(x)`, `MAX(x)`)
+ *   - Scalar functions (`ROUND(x, d)`, `ABS(x)`, `COALESCE(a, b, ...)`, `UPPER(s)`,
+ *                       `LOWER(s)`, `LENGTH(s)`, `SUBSTR(s, start, len)`)
+ */
+
+const AGG_FUNCS = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
+
+/**
+ * Derive a clean SQL table identifier from a filename (matching `cli/src/input.rs`).
+ * @param {string} name
+ * @param {number} idx
+ * @returns {string}
+ */
+export function deriveSqlTableName(name, idx = 0) {
+  const stem = name.split("::").pop().split(/[\\/]/).pop() || name;
+  const noExt = stem.split(".")[0] || stem;
+  const cleaned = noExt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned || /^[0-9]/.test(cleaned)) {
+    return `table_${idx}`;
+  }
+  return cleaned;
+}
+
+/**
+ * Extract a SQL statement from an LLM Markdown response (prefers ```sql fenced blocks).
+ * @param {string} text
+ * @returns {string}
+ */
+export function extractSqlCode(text) {
+  let sqlBlock = null;
+  let genericBlock = null;
+  let openLen = null;
+  let lang = "";
+  let lines = [];
+
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (openLen !== null) {
+      const m = trimmed.match(/^(`+)\s*$/);
+      if (m && m[1].length >= openLen) {
+        const code = lines.join("\n").trim();
+        if (lang === "sql" || lang === "sqlite") {
+          if (sqlBlock === null) sqlBlock = code;
+        } else if (lang === "" && genericBlock === null) {
+          genericBlock = code;
+        }
+        openLen = null;
+        lang = "";
+        lines = [];
+      } else {
+        lines.push(rawLine);
+      }
+    } else {
+      const m = trimmed.match(/^(`{3,})(.*)$/);
+      if (m) {
+        openLen = m[1].length;
+        lang = m[2].trim().split(/\s+/)[0].toLowerCase();
+        lines = [];
+      }
+    }
+  }
+  return sqlBlock ?? genericBlock ?? String(text || "").trim();
+}
+
+/**
+ * Convert tabular results to clean RFC 4180 CSV text.
+ * @param {string[]} headers
+ * @param {string[][]} rows
+ * @returns {string}
+ */
+export function rowsToCsv(headers, rows) {
+  const esc = (v) => {
+    const s = v === null || v === undefined ? "" : String(v);
+    if (/[",\r\n]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const out = [headers.map(esc).join(",")];
+  for (const row of rows) {
+    out.push(headers.map((_, i) => esc(row[i] ?? "")).join(","));
+  }
+  return out.join("\n") + "\n";
+}
+
+/**
+ * Execute a read-only SELECT query over local in-memory tables.
+ *
+ * @param {string} sqlText
+ * @param {Array<{name: string, sqlName?: string, headers: string[], rows: string[][]}>} tables
+ * @returns {{ headers: string[], rows: string[][], rowCount: number }}
+ */
+export function executeSqlQuery(sqlText, tables) {
+  const tokens = tokenizeSql(sqlText);
+  if (tokens.length === 0) {
+    throw new Error("SQL query is empty.");
+  }
+
+  const parser = new SqlParser(tokens);
+  const ast = parser.parseSelect();
+
+  const tableMap = new Map();
+  const usedNames = new Set();
+  tables.forEach((tbl, idx) => {
+    const base = tbl.sqlName || deriveSqlTableName(tbl.name, idx);
+    let sqlName = base;
+    let suffix = 2;
+    while (usedNames.has(sqlName.toLowerCase())) {
+      sqlName = `${base}_${suffix++}`;
+    }
+    usedNames.add(sqlName.toLowerCase());
+    const entry = {
+      sqlName,
+      originalName: tbl.name,
+      headers: tbl.headers,
+      rows: tbl.rows.map((r) =>
+        tbl.headers.map((_, ci) => coerceCellValue(r[ci] ?? "")),
+      ),
+    };
+    tableMap.set(sqlName.toLowerCase(), entry);
+    tableMap.set(tbl.name.toLowerCase(), entry);
+  });
+
+  const resolveTable = (name) => {
+    const found = tableMap.get(name.toLowerCase());
+    if (!found) {
+      const avail = [...new Set([...tableMap.values()].map((t) => t.sqlName))];
+      throw new Error(
+        `SQL Error: unknown table "${name}". Available tables: ${avail.join(", ")}.`,
+      );
+    }
+    return found;
+  };
+
+  // 1. Build initial FROM relation.
+  const baseTable = resolveTable(ast.from.table);
+  const baseAlias = (ast.from.alias || ast.from.table).toLowerCase();
+  const sources = [{ alias: baseAlias, table: baseTable }];
+
+  let joinedRows = baseTable.rows.map((r) => ({ [baseAlias]: rowToRecord(baseTable.headers, r) }));
+
+  // 2. Apply JOINs sequentially.
+  for (const join of ast.joins) {
+    const rightTable = resolveTable(join.table);
+    const rightAlias = (join.alias || join.table).toLowerCase();
+    sources.push({ alias: rightAlias, table: rightTable });
+
+    const nextRows = [];
+    const nullRightRecord = Object.fromEntries(
+      rightTable.headers.map((h) => [h.toLowerCase(), null]),
+    );
+
+    // Optimize simple equi-join (`a.k = b.k`) with hash join so medium tables stay snappy!
+    const equiKeys = extractEquiJoinKeys(join.on, rightAlias);
+    if (equiKeys) {
+      const index = new Map();
+      for (const r of rightTable.rows) {
+        const rec = rowToRecord(rightTable.headers, r);
+        const keyVal = evalExpr(equiKeys.rightExpr, { [rightAlias]: rec }, sources);
+        if (keyVal === null || keyVal === undefined) continue;
+        const k = normalizeJoinKey(keyVal);
+        let bucket = index.get(k);
+        if (!bucket) {
+          bucket = [];
+          index.set(k, bucket);
+        }
+        bucket.push(rec);
+      }
+      for (const leftRow of joinedRows) {
+        const leftVal = evalExpr(equiKeys.leftExpr, leftRow, sources);
+        const matches =
+          leftVal === null || leftVal === undefined
+            ? []
+            : index.get(normalizeJoinKey(leftVal)) || [];
+        if (matches.length > 0) {
+          for (const rec of matches) {
+            nextRows.push({ ...leftRow, [rightAlias]: rec });
+          }
+        } else if (join.type === "LEFT") {
+          nextRows.push({ ...leftRow, [rightAlias]: nullRightRecord });
+        }
+      }
+    } else {
+      for (const leftRow of joinedRows) {
+        let matched = false;
+        for (const r of rightTable.rows) {
+          const rec = rowToRecord(rightTable.headers, r);
+          const candidate = { ...leftRow, [rightAlias]: rec };
+          if (isTruthy(evalExpr(join.on, candidate, sources))) {
+            nextRows.push(candidate);
+            matched = true;
+          }
+        }
+        if (!matched && join.type === "LEFT") {
+          nextRows.push({ ...leftRow, [rightAlias]: nullRightRecord });
+        }
+      }
+    }
+    joinedRows = nextRows;
+  }
+
+  // 3. Apply WHERE filter.
+  if (ast.where) {
+    joinedRows = joinedRows.filter((row) => isTruthy(evalExpr(ast.where, row, sources)));
+  }
+
+  // 4. Expand SELECT `*` / `alias.*` items.
+  const selectItems = expandSelectItems(ast.select, sources);
+
+  // 5. Determine whether aggregation / GROUP BY is active.
+  const hasAggregate =
+    ast.groupBy.length > 0 ||
+    selectItems.some((item) => containsAggregate(item.expr)) ||
+    (ast.having ? containsAggregate(ast.having) : false);
+
+  let projectedRecords;
+  if (hasAggregate) {
+    const resolvedGroupBy = resolveGroupByExprs(ast.groupBy, selectItems);
+    const groups = new Map();
+    if (resolvedGroupBy.length === 0) {
+      groups.set("__all__", joinedRows);
+    } else {
+      for (const row of joinedRows) {
+        const keyVals = resolvedGroupBy.map((gExpr) => evalExpr(gExpr, row, sources));
+        const keyStr = JSON.stringify(keyVals);
+        let bucket = groups.get(keyStr);
+        if (!bucket) {
+          bucket = [];
+          groups.set(keyStr, bucket);
+        }
+        bucket.push(row);
+      }
+    }
+
+    projectedRecords = [];
+    for (const groupRows of groups.values()) {
+      const sampleRow = groupRows[0] || buildNullJoinedRow(sources);
+      if (ast.having && !isTruthy(evalAggExpr(ast.having, groupRows, sampleRow, sources))) {
+        continue;
+      }
+      const values = selectItems.map((item) =>
+        evalAggExpr(item.expr, groupRows, sampleRow, sources),
+      );
+      const aliasMap = buildAliasMap(selectItems, values);
+      projectedRecords.push({ values, aliasMap, sampleRow, groupRows });
+    }
+  } else {
+    projectedRecords = joinedRows.map((row) => {
+      const values = selectItems.map((item) => evalExpr(item.expr, row, sources));
+      const aliasMap = buildAliasMap(selectItems, values);
+      return { values, aliasMap, sampleRow: row, groupRows: [row] };
+    });
+  }
+
+  // 6. DISTINCT.
+  if (ast.distinct) {
+    const seen = new Set();
+    projectedRecords = projectedRecords.filter((rec) => {
+      const key = JSON.stringify(rec.values);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  // 7. ORDER BY.
+  if (ast.orderBy.length > 0) {
+    projectedRecords.sort((a, b) => {
+      for (const clause of ast.orderBy) {
+        const av = evalOrderExpr(clause.expr, a, sources, hasAggregate);
+        const bv = evalOrderExpr(clause.expr, b, sources, hasAggregate);
+        const cmp = compareValues(av, bv);
+        if (cmp !== 0) {
+          return clause.dir === "DESC" ? -cmp : cmp;
+        }
+      }
+      return 0;
+    });
+  }
+
+  // 8. LIMIT / OFFSET.
+  const offset = ast.offset ?? 0;
+  if (offset > 0) {
+    projectedRecords = projectedRecords.slice(offset);
+  }
+  if (ast.limit !== null) {
+    projectedRecords = projectedRecords.slice(0, ast.limit);
+  }
+
+  const headers = selectItems.map((item) => item.header);
+  const rows = projectedRecords.map((rec) => rec.values.map(formatOutputValue));
+  return { headers, rows, rowCount: rows.length };
+}
+
+function coerceCellValue(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (trimmed === "") return null;
+  // Preserve leading-zero codes (ZIP codes, padded IDs) and >15-digit integer IDs as exact strings.
+  if (/^[+-]?0\d+$/.test(trimmed)) {
+    return String(raw);
+  }
+  if (/^[+-]?\d{16,}$/.test(trimmed)) {
+    return String(raw);
+  }
+  if (/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return String(raw);
+}
+
+function rowToRecord(headers, values) {
+  const rec = Object.create(null);
+  for (let i = 0; i < headers.length; i++) {
+    rec[headers[i].toLowerCase()] = values[i] ?? null;
+  }
+  return rec;
+}
+
+function buildNullJoinedRow(sources) {
+  const out = {};
+  for (const s of sources) {
+    const rec = Object.create(null);
+    for (const h of s.table.headers) rec[h.toLowerCase()] = null;
+    out[s.alias] = rec;
+  }
+  return out;
+}
+
+function normalizeJoinKey(v) {
+  return typeof v === "number" ? `n:${v}` : `s:${String(v)}`;
+}
+
+function extractEquiJoinKeys(expr, rightAlias) {
+  if (!expr || expr.type !== "binary" || expr.op !== "=") return null;
+  const leftRefsRight = referencesTable(expr.left, rightAlias);
+  const rightRefsRight = referencesTable(expr.right, rightAlias);
+  if (!leftRefsRight && rightRefsRight) {
+    return { leftExpr: expr.left, rightExpr: expr.right };
+  }
+  if (leftRefsRight && !rightRefsRight) {
+    return { leftExpr: expr.right, rightExpr: expr.left };
+  }
+  return null;
+}
+
+function referencesTable(expr, alias) {
+  if (!expr) return false;
+  switch (expr.type) {
+    case "col":
+      return expr.table ? expr.table.toLowerCase() === alias : false;
+    case "binary":
+      return referencesTable(expr.left, alias) || referencesTable(expr.right, alias);
+    case "unary":
+      return referencesTable(expr.arg, alias);
+    case "call":
+      return expr.args.some((a) => referencesTable(a, alias));
+    case "between":
+      return (
+        referencesTable(expr.expr, alias) ||
+        referencesTable(expr.low, alias) ||
+        referencesTable(expr.high, alias)
+      );
+    case "case":
+      return (
+        referencesTable(expr.operand, alias) ||
+        expr.whens.some(
+          (w) => referencesTable(w.cond, alias) || referencesTable(w.result, alias),
+        ) ||
+        referencesTable(expr.elseExpr, alias)
+      );
+    default:
+      return false;
+  }
+}
+
+function resolveGroupByExprs(groupByList, selectItems) {
+  const aliasLookup = new Map();
+  for (const item of selectItems) {
+    if (item.explicitAlias) {
+      aliasLookup.set(item.header.toLowerCase(), item.expr);
+    }
+  }
+  return groupByList.map((expr) => {
+    if (expr.type === "literal" && typeof expr.value === "number" && Number.isInteger(expr.value)) {
+      const idx = expr.value - 1;
+      if (idx < 0 || idx >= selectItems.length) {
+        throw new Error(
+          `SQL Error: GROUP BY ordinal ${expr.value} out of range (1..${selectItems.length}).`,
+        );
+      }
+      return selectItems[idx].expr;
+    }
+    if (expr.type === "col" && !expr.table) {
+      const mapped = aliasLookup.get(expr.name.toLowerCase());
+      if (mapped) {
+        return mapped;
+      }
+    }
+    return expr;
+  });
+}
+
+function expandSelectItems(selectList, sources) {
+  const out = [];
+  for (const item of selectList) {
+    if (item.expr.type === "star") {
+      const targetSources = item.expr.table
+        ? sources.filter((s) => s.alias === item.expr.table.toLowerCase())
+        : sources;
+      if (targetSources.length === 0) {
+        throw new Error(`SQL Error: unknown table alias "${item.expr.table}" in SELECT *.`);
+      }
+      for (const s of targetSources) {
+        for (const h of s.table.headers) {
+          out.push({
+            expr: { type: "col", table: s.alias, name: h },
+            header: h,
+          });
+        }
+      }
+    } else {
+      out.push({
+        expr: item.expr,
+        header: item.alias || defaultHeaderName(item.expr),
+        explicitAlias: Boolean(item.alias),
+      });
+    }
+  }
+  return out;
+}
+
+function defaultHeaderName(expr) {
+  switch (expr.type) {
+    case "col":
+      return expr.name;
+    case "call":
+      return `${expr.name.toLowerCase()}(${expr.args.map(defaultHeaderName).join(", ")})`;
+    case "star":
+      return "*";
+    case "literal":
+      return String(expr.value);
+    default:
+      return "expr";
+  }
+}
+
+function buildAliasMap(selectItems, values) {
+  const map = Object.create(null);
+  selectItems.forEach((item, i) => {
+    map[item.header.toLowerCase()] = values[i];
+  });
+  return map;
+}
+
+function containsAggregate(expr) {
+  if (!expr) return false;
+  switch (expr.type) {
+    case "call":
+      return AGG_FUNCS.has(expr.name) || expr.args.some(containsAggregate);
+    case "binary":
+      return containsAggregate(expr.left) || containsAggregate(expr.right);
+    case "unary":
+      return containsAggregate(expr.arg);
+    case "in":
+      return containsAggregate(expr.expr) || expr.list.some(containsAggregate);
+    case "isnull":
+      return containsAggregate(expr.expr);
+    case "between":
+      return (
+        containsAggregate(expr.expr) ||
+        containsAggregate(expr.low) ||
+        containsAggregate(expr.high)
+      );
+    case "case":
+      return (
+        containsAggregate(expr.operand) ||
+        expr.whens.some((w) => containsAggregate(w.cond) || containsAggregate(w.result)) ||
+        containsAggregate(expr.elseExpr)
+      );
+    default:
+      return false;
+  }
+}
+
+function evalOrderExpr(expr, rec, sources, hasAggregate) {
+  if (expr.type === "col" && !expr.table) {
+    const key = expr.name.toLowerCase();
+    if (key in rec.aliasMap) {
+      return rec.aliasMap[key];
+    }
+  }
+  if (expr.type === "literal" && typeof expr.value === "number" && Number.isInteger(expr.value)) {
+    const idx = expr.value - 1;
+    if (idx >= 0 && idx < rec.values.length) {
+      return rec.values[idx];
+    }
+  }
+  return hasAggregate
+    ? evalAggExpr(expr, rec.groupRows, rec.sampleRow, sources)
+    : evalExpr(expr, rec.sampleRow, sources);
+}
+
+function evalAggExpr(expr, groupRows, sampleRow, sources) {
+  if (expr.type === "call" && AGG_FUNCS.has(expr.name)) {
+    if (expr.args.length !== 1) {
+      throw new Error(`SQL Error: ${expr.name}() requires exactly 1 argument.`);
+    }
+    if (expr.name === "COUNT") {
+      if (expr.args[0].type === "star") {
+        return groupRows.length;
+      }
+      const vals = groupRows
+        .map((r) => evalExpr(expr.args[0], r, sources))
+        .filter((v) => v !== null && v !== undefined);
+      if (expr.distinct) {
+        return new Set(vals.map((v) => JSON.stringify(v))).size;
+      }
+      return vals.length;
+    }
+    if (expr.args[0].type === "star") {
+      throw new Error(`SQL Error: ${expr.name}(*) is not valid; specify a column or expression.`);
+    }
+    let vals = groupRows
+      .map((r) => evalExpr(expr.args[0], r, sources))
+      .filter((v) => v !== null && v !== undefined);
+    if (expr.distinct) {
+      const seen = new Set();
+      vals = vals.filter((v) => {
+        const key = JSON.stringify(v);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    if (vals.length === 0) return null;
+
+    if (expr.name === "SUM") {
+      return vals.reduce((acc, v) => acc + toNumber(v), 0);
+    }
+    if (expr.name === "AVG") {
+      return vals.reduce((acc, v) => acc + toNumber(v), 0) / vals.length;
+    }
+    if (expr.name === "MIN") {
+      return vals.reduce((best, v) => (compareValues(v, best) < 0 ? v : best));
+    }
+    if (expr.name === "MAX") {
+      return vals.reduce((best, v) => (compareValues(v, best) > 0 ? v : best));
+    }
+  }
+
+  switch (expr.type) {
+    case "binary": {
+      if (expr.op === "AND") {
+        return (
+          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources)) &&
+          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources))
+        );
+      }
+      if (expr.op === "OR") {
+        return (
+          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources)) ||
+          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources))
+        );
+      }
+      const l = evalAggExpr(expr.left, groupRows, sampleRow, sources);
+      const r = evalAggExpr(expr.right, groupRows, sampleRow, sources);
+      return evalBinaryOp(expr.op, l, r);
+    }
+    case "unary": {
+      const v = evalAggExpr(expr.arg, groupRows, sampleRow, sources);
+      return evalUnaryOp(expr.op, v);
+    }
+    case "call": {
+      const args = expr.args.map((a) => evalAggExpr(a, groupRows, sampleRow, sources));
+      return evalScalarFunc(expr.name, args);
+    }
+    case "isnull": {
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
+      return expr.not ? v !== null && v !== undefined : v === null || v === undefined;
+    }
+    case "in": {
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
+      if (v === null || v === undefined) return false;
+      const list = expr.list.map((x) => evalAggExpr(x, groupRows, sampleRow, sources));
+      const matched = list.some((item) => compareValues(v, item) === 0);
+      return expr.not ? !matched : matched;
+    }
+    case "between": {
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
+      const lo = evalAggExpr(expr.low, groupRows, sampleRow, sources);
+      const hi = evalAggExpr(expr.high, groupRows, sampleRow, sources);
+      if (v === null || lo === null || hi === null) return false;
+      const inside = compareValues(v, lo) >= 0 && compareValues(v, hi) <= 0;
+      return expr.not ? !inside : inside;
+    }
+    case "case": {
+      if (expr.operand) {
+        const opVal = evalAggExpr(expr.operand, groupRows, sampleRow, sources);
+        for (const w of expr.whens) {
+          const wVal = evalAggExpr(w.cond, groupRows, sampleRow, sources);
+          if (opVal !== null && wVal !== null && compareValues(opVal, wVal) === 0) {
+            return evalAggExpr(w.result, groupRows, sampleRow, sources);
+          }
+        }
+      } else {
+        for (const w of expr.whens) {
+          if (isTruthy(evalAggExpr(w.cond, groupRows, sampleRow, sources))) {
+            return evalAggExpr(w.result, groupRows, sampleRow, sources);
+          }
+        }
+      }
+      return expr.elseExpr ? evalAggExpr(expr.elseExpr, groupRows, sampleRow, sources) : null;
+    }
+    default:
+      return evalExpr(expr, sampleRow, sources);
+  }
+}
+
+function evalExpr(expr, row, sources) {
+  switch (expr.type) {
+    case "literal":
+      return expr.value;
+    case "col":
+      return resolveColumn(expr.table, expr.name, row, sources);
+    case "unary":
+      return evalUnaryOp(expr.op, evalExpr(expr.arg, row, sources));
+    case "binary": {
+      if (expr.op === "AND") {
+        return isTruthy(evalExpr(expr.left, row, sources)) &&
+          isTruthy(evalExpr(expr.right, row, sources));
+      }
+      if (expr.op === "OR") {
+        return isTruthy(evalExpr(expr.left, row, sources)) ||
+          isTruthy(evalExpr(expr.right, row, sources));
+      }
+      const l = evalExpr(expr.left, row, sources);
+      const r = evalExpr(expr.right, row, sources);
+      return evalBinaryOp(expr.op, l, r);
+    }
+    case "isnull": {
+      const v = evalExpr(expr.expr, row, sources);
+      return expr.not ? v !== null && v !== undefined : v === null || v === undefined;
+    }
+    case "in": {
+      const v = evalExpr(expr.expr, row, sources);
+      if (v === null || v === undefined) return false;
+      const matched = expr.list.some(
+        (item) => compareValues(v, evalExpr(item, row, sources)) === 0,
+      );
+      return expr.not ? !matched : matched;
+    }
+    case "between": {
+      const v = evalExpr(expr.expr, row, sources);
+      const lo = evalExpr(expr.low, row, sources);
+      const hi = evalExpr(expr.high, row, sources);
+      if (v === null || lo === null || hi === null) return false;
+      const inside = compareValues(v, lo) >= 0 && compareValues(v, hi) <= 0;
+      return expr.not ? !inside : inside;
+    }
+    case "case": {
+      if (expr.operand) {
+        const opVal = evalExpr(expr.operand, row, sources);
+        for (const w of expr.whens) {
+          const wVal = evalExpr(w.cond, row, sources);
+          if (opVal !== null && wVal !== null && compareValues(opVal, wVal) === 0) {
+            return evalExpr(w.result, row, sources);
+          }
+        }
+      } else {
+        for (const w of expr.whens) {
+          if (isTruthy(evalExpr(w.cond, row, sources))) {
+            return evalExpr(w.result, row, sources);
+          }
+        }
+      }
+      return expr.elseExpr ? evalExpr(expr.elseExpr, row, sources) : null;
+    }
+    case "call": {
+      const args = expr.args.map((a) => evalExpr(a, row, sources));
+      return evalScalarFunc(expr.name, args);
+    }
+    default:
+      throw new Error(`SQL Error: unsupported expression type "${expr.type}".`);
+  }
+}
+
+function resolveColumn(tableAlias, colName, row, sources) {
+  const lowerCol = colName.toLowerCase();
+  if (tableAlias) {
+    const lowerTbl = tableAlias.toLowerCase();
+    const rec = row[lowerTbl];
+    if (!rec) {
+      throw new Error(`SQL Error: unknown table alias "${tableAlias}".`);
+    }
+    if (!(lowerCol in rec)) {
+      throw new Error(`SQL Error: column "${colName}" not found on table "${tableAlias}".`);
+    }
+    return rec[lowerCol];
+  }
+
+  for (const s of sources) {
+    const rec = row[s.alias];
+    if (rec && lowerCol in rec) {
+      return rec[lowerCol];
+    }
+  }
+  const avail = sources.flatMap((s) => s.table.headers.map((h) => `${s.alias}.${h}`));
+  throw new Error(`SQL Error: no such column "${colName}". Available: ${avail.join(", ")}.`);
+}
+
+function evalUnaryOp(op, v) {
+  if (op === "NOT") return !isTruthy(v);
+  if (op === "-") return v === null || v === undefined ? null : -toNumber(v);
+  if (op === "+") return v === null || v === undefined ? null : toNumber(v);
+  throw new Error(`SQL Error: unknown unary operator "${op}".`);
+}
+
+function evalBinaryOp(op, l, r) {
+  if (op === "LIKE" || op === "NOT LIKE") {
+    if (l === null || r === null) return false;
+    const regexStr =
+      "^" +
+      String(r)
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/%/g, ".*")
+        .replace(/_/g, ".") +
+      "$";
+    const ok = new RegExp(regexStr, "i").test(String(l));
+    return op === "LIKE" ? ok : !ok;
+  }
+  if (op === "+" || op === "-" || op === "*" || op === "/") {
+    if (l === null || r === null) return null;
+    const ln = toNumber(l);
+    const rn = toNumber(r);
+    if (op === "+") return ln + rn;
+    if (op === "-") return ln - rn;
+    if (op === "*") return ln * rn;
+    return rn === 0 ? null : ln / rn;
+  }
+  if (op === "=" || op === "!=" || op === "<>") {
+    if (l === null || r === null) return false;
+    const eq = compareValues(l, r) === 0;
+    return op === "=" ? eq : !eq;
+  }
+  if (op === "<" || op === "<=" || op === ">" || op === ">=") {
+    if (l === null || r === null) return false;
+    const cmp = compareValues(l, r);
+    if (op === "<") return cmp < 0;
+    if (op === "<=") return cmp <= 0;
+    if (op === ">") return cmp > 0;
+    return cmp >= 0;
+  }
+  throw new Error(`SQL Error: unsupported operator "${op}".`);
+}
+
+function evalScalarFunc(name, args) {
+  switch (name) {
+    case "ROUND": {
+      if (args.length < 1 || args.length > 2) {
+        throw new Error("SQL Error: ROUND() expects 1 or 2 arguments.");
+      }
+      if (args[0] === null || args[0] === undefined) return null;
+      const digits = args.length > 1 ? Math.max(0, Math.min(10, Number(args[1]) || 0)) : 0;
+      const factor = 10 ** digits;
+      return Math.round(toNumber(args[0]) * factor) / factor;
+    }
+    case "ABS":
+      if (args.length !== 1) throw new Error("SQL Error: ABS() expects 1 argument.");
+      return args[0] === null || args[0] === undefined ? null : Math.abs(toNumber(args[0]));
+    case "COALESCE":
+      if (args.length < 1) throw new Error("SQL Error: COALESCE() expects at least 1 argument.");
+      return args.find((a) => a !== null && a !== undefined) ?? null;
+    case "UPPER":
+      if (args.length !== 1) throw new Error("SQL Error: UPPER() expects 1 argument.");
+      return args[0] === null || args[0] === undefined ? null : String(args[0]).toUpperCase();
+    case "LOWER":
+      if (args.length !== 1) throw new Error("SQL Error: LOWER() expects 1 argument.");
+      return args[0] === null || args[0] === undefined ? null : String(args[0]).toLowerCase();
+    case "LENGTH":
+      if (args.length !== 1) throw new Error("SQL Error: LENGTH() expects 1 argument.");
+      return args[0] === null || args[0] === undefined ? null : String(args[0]).length;
+    case "SUBSTR":
+    case "SUBSTRING": {
+      if (args.length < 2 || args.length > 3) {
+        throw new Error(`SQL Error: ${name}() expects 2 or 3 arguments.`);
+      }
+      if (args[0] === null || args[0] === undefined) return null;
+      const str = String(args[0]);
+      const start = Math.max(1, Number(args[1]) || 1) - 1;
+      const len = args.length > 2 ? Math.max(0, Number(args[2]) || 0) : str.length;
+      return str.slice(start, start + len);
+    }
+    default:
+      throw new Error(`SQL Error: unsupported function "${name}".`);
+  }
+}
+
+function toNumber(v) {
+  if (typeof v === "number") return v;
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    throw new Error(`SQL Error: expected numeric value, got "${v}".`);
+  }
+  return n;
+}
+
+function isTruthy(v) {
+  return Boolean(v) && v !== 0 && v !== "";
+}
+
+function compareValues(a, b) {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return -1;
+  if (b === null || b === undefined) return 1;
+  if (typeof a === "number" && typeof b === "number") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function formatOutputValue(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) return String(v);
+    return String(Number(v.toFixed(6)));
+  }
+  return String(v);
+}
+
+// ---------------- SQL Lexer & Recursive-Descent Parser ----------------
+
+const KEYWORDS = new Set([
+  "SELECT", "DISTINCT", "FROM", "AS", "JOIN", "INNER", "LEFT", "OUTER", "ON",
+  "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC", "LIMIT", "OFFSET",
+  "AND", "OR", "NOT", "IS", "NULL", "IN", "LIKE", "BETWEEN", "CASE", "WHEN",
+  "THEN", "ELSE", "END", "TRUE", "FALSE",
+]);
+
+function tokenizeSql(src) {
+  const tokens = [];
+  let i = 0;
+  const len = src.length;
+
+  while (i < len) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "-" && src[i + 1] === "-") {
+      while (i < len && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (src[i] === "*" && src[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error("SQL Syntax Error: unterminated block comment.");
+      }
+      continue;
+    }
+    if (ch === "'") {
+      let str = "";
+      let closed = false;
+      i++;
+      while (i < len) {
+        if (src[i] === "'" && src[i + 1] === "'") {
+          str += "'";
+          i += 2;
+        } else if (src[i] === "'") {
+          i++;
+          closed = true;
+          break;
+        } else {
+          str += src[i++];
+        }
+      }
+      if (!closed) {
+        throw new Error("SQL Syntax Error: unterminated string literal.");
+      }
+      tokens.push({ kind: "str", value: str });
+      continue;
+    }
+    if (ch === '"' || ch === "`") {
+      const quote = ch;
+      let ident = "";
+      let closed = false;
+      i++;
+      while (i < len) {
+        if (src[i] === quote && src[i + 1] === quote) {
+          ident += quote;
+          i += 2;
+        } else if (src[i] === quote) {
+          i++;
+          closed = true;
+          break;
+        } else {
+          ident += src[i++];
+        }
+      }
+      if (!closed) {
+        throw new Error("SQL Syntax Error: unterminated quoted identifier.");
+      }
+      tokens.push({ kind: "ident", value: ident });
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(src[i + 1] || ""))) {
+      let num = "";
+      while (i < len && /[0-9]/.test(src[i])) num += src[i++];
+      if (i < len && src[i] === ".") {
+        num += src[i++];
+        while (i < len && /[0-9]/.test(src[i])) num += src[i++];
+      }
+      if (i < len && (src[i] === "e" || src[i] === "E")) {
+        const expStart = i;
+        let exp = src[i++];
+        if (i < len && (src[i] === "+" || src[i] === "-")) exp += src[i++];
+        const digitsStart = i;
+        while (i < len && /[0-9]/.test(src[i])) exp += src[i++];
+        if (i === digitsStart) {
+          throw new Error(`SQL Syntax Error: invalid numeric exponent at position ${expStart}.`);
+        }
+        num += exp;
+      }
+      if (i < len && src[i] === ".") {
+        throw new Error(`SQL Syntax Error: malformed numeric literal "${num}."`);
+      }
+      const parsedNum = Number(num);
+      if (!Number.isFinite(parsedNum)) {
+        throw new Error(`SQL Syntax Error: invalid numeric literal "${num}".`);
+      }
+      tokens.push({ kind: "num", value: parsedNum });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let word = "";
+      while (i < len && /[A-Za-z0-9_]/.test(src[i])) word += src[i++];
+      const upper = word.toUpperCase();
+      if (KEYWORDS.has(upper)) {
+        tokens.push({ kind: "kw", value: upper });
+      } else {
+        tokens.push({ kind: "ident", value: word });
+      }
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (two === "!=" || two === "<>" || two === "<=" || two === ">=") {
+      tokens.push({ kind: "op", value: two });
+      i += 2;
+      continue;
+    }
+    if ("(),.;+-*/=<>".includes(ch)) {
+      tokens.push({ kind: "op", value: ch });
+      i++;
+      continue;
+    }
+    throw new Error(`SQL Syntax Error: unexpected character "${ch}" at position ${i}.`);
+  }
+  return tokens;
+}
+
+class SqlParser {
+  constructor(tokens) {
+    this.tokens = tokens;
+    this.pos = 0;
+  }
+
+  peek(offset = 0) {
+    return this.tokens[this.pos + offset] || null;
+  }
+
+  matchKw(kw) {
+    const t = this.peek();
+    if (t && t.kind === "kw" && t.value === kw) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  matchOp(op) {
+    const t = this.peek();
+    if (t && t.kind === "op" && t.value === op) {
+      this.pos++;
+      return true;
+    }
+    return false;
+  }
+
+  expectKw(kw) {
+    if (!this.matchKw(kw)) {
+      const got = this.peek() ? this.peek().value : "EOF";
+      throw new Error(`SQL Syntax Error: expected ${kw}, got "${got}".`);
+    }
+  }
+
+  expectOp(op) {
+    if (!this.matchOp(op)) {
+      const got = this.peek() ? this.peek().value : "EOF";
+      throw new Error(`SQL Syntax Error: expected "${op}", got "${got}".`);
+    }
+  }
+
+  parseIdent() {
+    const t = this.peek();
+    if (t && t.kind === "ident") {
+      this.pos++;
+      return t.value;
+    }
+    throw new Error(`SQL Syntax Error: expected identifier, got "${t ? t.value : "EOF"}".`);
+  }
+
+  parseSelect() {
+    const first = this.peek();
+    if (!first || first.kind !== "kw" || first.value !== "SELECT") {
+      throw new Error(
+        `SQL Error: only read-only SELECT queries are permitted (got "${first ? first.value : "EOF"}").`,
+      );
+    }
+    this.pos++;
+    const distinct = this.matchKw("DISTINCT");
+
+    const select = [];
+    do {
+      const expr = this.parseSelectExpr();
+      let alias = null;
+      if (this.matchKw("AS")) {
+        alias = this.parseIdent();
+      } else if (this.peek() && this.peek().kind === "ident") {
+        alias = this.parseIdent();
+      }
+      select.push({ expr, alias });
+    } while (this.matchOp(","));
+
+    this.expectKw("FROM");
+    const fromTable = this.parseIdent();
+    let fromAlias = null;
+    if (this.matchKw("AS")) {
+      fromAlias = this.parseIdent();
+    } else if (this.peek() && this.peek().kind === "ident") {
+      fromAlias = this.parseIdent();
+    }
+
+    const joins = [];
+    while (true) {
+      let joinType = null;
+      if (this.matchKw("INNER")) {
+        this.expectKw("JOIN");
+        joinType = "INNER";
+      } else if (this.matchKw("LEFT")) {
+        this.matchKw("OUTER");
+        this.expectKw("JOIN");
+        joinType = "LEFT";
+      } else if (this.matchKw("JOIN")) {
+        joinType = "INNER";
+      } else {
+        break;
+      }
+      const jTable = this.parseIdent();
+      let jAlias = null;
+      if (this.matchKw("AS")) {
+        jAlias = this.parseIdent();
+      } else if (this.peek() && this.peek().kind === "ident") {
+        jAlias = this.parseIdent();
+      }
+      this.expectKw("ON");
+      const on = this.parseOr();
+      joins.push({ type: joinType, table: jTable, alias: jAlias, on });
+    }
+
+    let where = null;
+    if (this.matchKw("WHERE")) {
+      where = this.parseOr();
+    }
+
+    const groupBy = [];
+    if (this.matchKw("GROUP")) {
+      this.expectKw("BY");
+      do {
+        groupBy.push(this.parseAdd());
+      } while (this.matchOp(","));
+    }
+
+    let having = null;
+    if (this.matchKw("HAVING")) {
+      having = this.parseOr();
+    }
+
+    const orderBy = [];
+    if (this.matchKw("ORDER")) {
+      this.expectKw("BY");
+      do {
+        const expr = this.parseAdd();
+        let dir = "ASC";
+        if (this.matchKw("DESC")) dir = "DESC";
+        else this.matchKw("ASC");
+        orderBy.push({ expr, dir });
+      } while (this.matchOp(","));
+    }
+
+    let limit = null;
+    let offset = null;
+    if (this.matchKw("LIMIT")) {
+      const t = this.peek();
+      if (!t || t.kind !== "num") {
+        throw new Error("SQL Syntax Error: LIMIT requires a non-negative integer.");
+      }
+      this.pos++;
+      limit = Math.max(0, Math.floor(t.value));
+      if (this.matchKw("OFFSET")) {
+        const ot = this.peek();
+        if (!ot || ot.kind !== "num") {
+          throw new Error("SQL Syntax Error: OFFSET requires a non-negative integer.");
+        }
+        this.pos++;
+        offset = Math.max(0, Math.floor(ot.value));
+      }
+    }
+
+    this.matchOp(";");
+    if (this.pos < this.tokens.length) {
+      throw new Error(`SQL Syntax Error: unexpected token "${this.peek().value}".`);
+    }
+
+    return {
+      distinct,
+      select,
+      from: { table: fromTable, alias: fromAlias },
+      joins,
+      where,
+      groupBy,
+      having,
+      orderBy,
+      limit,
+      offset,
+    };
+  }
+
+  parseSelectExpr() {
+    if (this.matchOp("*")) {
+      return { type: "star", table: null };
+    }
+    const t0 = this.peek(0);
+    const t1 = this.peek(1);
+    const t2 = this.peek(2);
+    if (t0?.kind === "ident" && t1?.kind === "op" && t1.value === "." && t2?.kind === "op" && t2.value === "*") {
+      this.pos += 3;
+      return { type: "star", table: t0.value };
+    }
+    return this.parseOr();
+  }
+
+  parseOr() {
+    let left = this.parseAnd();
+    while (this.matchKw("OR")) {
+      left = { type: "binary", op: "OR", left, right: this.parseAnd() };
+    }
+    return left;
+  }
+
+  parseAnd() {
+    let left = this.parseNot();
+    while (this.matchKw("AND")) {
+      left = { type: "binary", op: "AND", left, right: this.parseNot() };
+    }
+    return left;
+  }
+
+  parseNot() {
+    if (this.matchKw("NOT")) {
+      return { type: "unary", op: "NOT", arg: this.parseNot() };
+    }
+    return this.parseComparison();
+  }
+
+  parseComparison() {
+    let left = this.parseAdd();
+    if (this.matchKw("IS")) {
+      const not = this.matchKw("NOT");
+      this.expectKw("NULL");
+      return { type: "isnull", expr: left, not };
+    }
+    const negated = this.matchKw("NOT");
+    if (this.matchKw("IN")) {
+      this.expectOp("(");
+      const list = [];
+      if (!this.matchOp(")")) {
+        do {
+          list.push(this.parseAdd());
+        } while (this.matchOp(","));
+        this.expectOp(")");
+      }
+      return { type: "in", expr: left, list, not: negated };
+    }
+    if (this.matchKw("BETWEEN")) {
+      const low = this.parseAdd();
+      this.expectKw("AND");
+      const high = this.parseAdd();
+      return { type: "between", expr: left, low, high, not: negated };
+    }
+    if (this.matchKw("LIKE")) {
+      const right = this.parseAdd();
+      return { type: "binary", op: negated ? "NOT LIKE" : "LIKE", left, right };
+    }
+    if (negated) {
+      throw new Error("SQL Syntax Error: expected IN, LIKE, or BETWEEN after NOT.");
+    }
+    const t = this.peek();
+    if (t && t.kind === "op" && ["=", "!=", "<>", "<", "<=", ">", ">="].includes(t.value)) {
+      this.pos++;
+      return { type: "binary", op: t.value, left, right: this.parseAdd() };
+    }
+    return left;
+  }
+
+  parseAdd() {
+    let left = this.parseMul();
+    while (true) {
+      if (this.matchOp("+")) {
+        left = { type: "binary", op: "+", left, right: this.parseMul() };
+      } else if (this.matchOp("-")) {
+        left = { type: "binary", op: "-", left, right: this.parseMul() };
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  parseMul() {
+    let left = this.parseUnary();
+    while (true) {
+      if (this.matchOp("*")) {
+        left = { type: "binary", op: "*", left, right: this.parseUnary() };
+      } else if (this.matchOp("/")) {
+        left = { type: "binary", op: "/", left, right: this.parseUnary() };
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  parseUnary() {
+    if (this.matchOp("-")) {
+      return { type: "unary", op: "-", arg: this.parseUnary() };
+    }
+    if (this.matchOp("+")) {
+      return { type: "unary", op: "+", arg: this.parseUnary() };
+    }
+    return this.parsePrimary();
+  }
+
+  parsePrimary() {
+    const t = this.peek();
+    if (!t) throw new Error("SQL Syntax Error: unexpected end of query.");
+
+    if (this.matchOp("(")) {
+      const expr = this.parseOr();
+      this.expectOp(")");
+      return expr;
+    }
+    if (t.kind === "num") {
+      this.pos++;
+      return { type: "literal", value: t.value };
+    }
+    if (t.kind === "str") {
+      this.pos++;
+      return { type: "literal", value: t.value };
+    }
+    if (this.matchKw("CASE")) {
+      let operand = null;
+      if (!this.peek() || this.peek().kind !== "kw" || this.peek().value !== "WHEN") {
+        operand = this.parseAdd();
+      }
+      const whens = [];
+      while (this.matchKw("WHEN")) {
+        const cond = this.parseOr();
+        this.expectKw("THEN");
+        const result = this.parseOr();
+        whens.push({ cond, result });
+      }
+      if (whens.length === 0) {
+        throw new Error("SQL Syntax Error: CASE requires at least one WHEN ... THEN clause.");
+      }
+      let elseExpr = null;
+      if (this.matchKw("ELSE")) {
+        elseExpr = this.parseOr();
+      }
+      this.expectKw("END");
+      return { type: "case", operand, whens, elseExpr };
+    }
+    if (this.matchKw("NULL")) {
+      return { type: "literal", value: null };
+    }
+    if (this.matchKw("TRUE")) {
+      return { type: "literal", value: true };
+    }
+    if (this.matchKw("FALSE")) {
+      return { type: "literal", value: false };
+    }
+    if (t.kind === "ident") {
+      this.pos++;
+      if (this.matchOp("(")) {
+        const funcName = t.value.toUpperCase();
+        const distinct = this.matchKw("DISTINCT");
+        const args = [];
+        if (!this.matchOp(")")) {
+          do {
+            if (this.matchOp("*")) {
+              args.push({ type: "star", table: null });
+            } else {
+              args.push(this.parseOr());
+            }
+          } while (this.matchOp(","));
+          this.expectOp(")");
+        }
+        return { type: "call", name: funcName, distinct, args };
+      }
+      if (this.matchOp(".")) {
+        const col = this.parseIdent();
+        return { type: "col", table: t.value, name: col };
+      }
+      return { type: "col", table: null, name: t.value };
+    }
+    throw new Error(`SQL Syntax Error: unexpected token "${t.value}".`);
+  }
+}

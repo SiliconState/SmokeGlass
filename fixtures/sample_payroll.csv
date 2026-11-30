@@ -1,0 +1,7 @@
+employee_id,department,salary_usd,hire_date,notes
+E-001,Engineering,124500.00,2022-03-14,Synthetic note A
+E-002,Engineering,131200.00,2022-07-21,Synthetic note B
+E-003,Engineering,119800.00,2023-01-09,Synthetic note C
+E-004,Engineering,142000.00,2023-06-18,Synthetic note D
+E-005,Engineering,128400.00,2024-02-01,Synthetic note E
+E-006,Executive_Rare_Dept,1428912.50,2021-11-05,Synthetic confidential acquisition note
