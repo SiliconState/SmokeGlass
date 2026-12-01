@@ -79,3 +79,7 @@ Warm 100k prompts took 46.5–56.2 ms vs 158.1–166.1 ms stateless; first 4 MiB
 ## Segment 5: free construction-only storage earlier
 
 Use the same 20,001/100,001-row allocator probe and `build_peak_mib`, but pin the pre-change WASM at `ab1ee96` as a separate comparison worker. The measurement demands exact profile/inspect/scrub parity and compares paired warm prompt medians (guard: no greater than 15% plus 1 ms). Keep retained memory, product artifact validation, and fail-closed behavior in scope; no changes to indexing rules. First test a single earlier drop of `processed_cells`; confirm once if it materially reduces peak and capacity, then stop this pass.
+
+**Results #19–20 (`72bf27f`):** Releasing the temporary deduplication set after the cell walk cut the 100,001-row build peak from 124.13 to 113.16 MiB (−8.8%) and WASM linear-memory capacity from 184.06 to 147.50 MiB (−19.9%). Retained gate heap stayed at 61.18 MiB; 20,001-row peak and capacity were unchanged. Both runs matched the pinned WASM's profile, verdict, audit, and scrub responses, passed the warm-prompt latency guard and all repository checks, and reproduced the same byte counts. The repeat tied, so no new source commit was needed.
+
+**Stop decision:** Significant gains across measured Airlock workloads justify ending this optimization pass. They do not establish wins for the rest of SmokeGlass or for untested devices. Measure real workload and device constraints before changing the retained index representation or starting another segment.

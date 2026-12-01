@@ -4,7 +4,7 @@ All notable changes to SmokeGlass are recorded here.
 
 ## [Unreleased]
 
-This release closes every finding from the external defect audit (`DEF-01` to `DEF-24`), hardens the offline sandbox at the kernel level, moves the browser Airlock off the main thread, and makes the Airlock scanner 8x to 48x faster.
+This release closes the external defect-audit findings (`DEF-01` to `DEF-24`), hardens the offline sandbox at the kernel level, and reduces Airlock scanning latency and browser index-build memory.
 
 ### Security fixes
 
@@ -47,7 +47,7 @@ This release closes every finding from the external defect audit (`DEF-01` to `D
 
 ### Added
 
-- **Airlock Web Worker with a session gate (browser):** every `smokeglass.wasm` call runs in a network-locked worker (`web/airlock-worker.mjs`), so profiling and inspection never freeze the page. The worker keeps one Airlock gate snapshot per loaded table set and `(k, strict)` options instead of rebuilding the index on every keystroke. Every inspection first syncs the worker to the current vault, crashed workers are restarted with the vault replayed, and the app falls back to the main thread when workers are unavailable.
+- **Airlock Web Worker with a session gate (browser):** profiling and inspection run in a network-locked worker. With compatible WASM, the worker retains one built Airlock gate for the current tables, context cells, and `(k, strict)` options, without resending a serialized snapshot on every inspection. The app syncs the current vault before inspection and replays it after a worker restart. When workers are unavailable, the main-thread fallback uses a snapshot and fresh WASM memory for each request.
 - **`AirlockGate::to_snapshot` / `AirlockGate::from_snapshot`:** a versioned, serializable gate snapshot with identical verdicts on reload.
 - **SQL engine:** non-recursive `WITH` CTEs (chained, with column lists), derived tables in `FROM`/`JOIN`, and uncorrelated `IN (SELECT ...)` and scalar subqueries. `WITH RECURSIVE`, correlated subqueries, and every mutating statement are still rejected.
 - **CLI `--sanitize-headers`** on `profile`, `check-egress`, and `run`.
@@ -57,6 +57,8 @@ This release closes every finding from the external defect audit (`DEF-01` to `D
 
 ### Performance
 
+- In the synthetic 20,001-row benchmark, native inspection fell from 21.13 ms to 5.75–6.02 ms. In headless Chrome, warm prompt inspection fell from 30.3–30.8 ms to 7.0–7.2 ms after retaining the built gate in the worker. Browser timings exclude UI debounce and rendering.
+- At 100,001 synthetic rows, releasing temporary deduplication storage earlier reduced peak live Rust heap during indexing from 124.13 MiB to 113.16 MiB and WASM linear-memory capacity from 184.06 MiB to 147.50 MiB. The retained gate size did not change. See [the benchmark notes](.auto/prompt.md) for workloads and controls.
 - A 4-byte-gram Bloom prefilter per payload view skips exact searches only when a token is provably absent, so verdicts are unchanged. Numeric reformat lookups use a sorted index, needle encodings reuse scratch buffers, gate construction uses Fx hash maps and an ASCII fast path, and date reformats are generated lazily.
 - Measured with 20,000 rows (about 120,000 guarded tokens): native inspection went from 716 ms to 55 ms on a 3.7 KB payload and from 4.2 s to 57 ms on a 37 KB payload; the Airlock work behind one browser keystroke went from 1.57 s on the main thread to about 130 ms in the worker, with the main thread never blocked for more than a few milliseconds.
 
