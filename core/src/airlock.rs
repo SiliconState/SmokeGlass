@@ -1648,10 +1648,20 @@ fn check_token(
         }
     }
 
+    // Base32 and Base64 probes use the first 32 raw bits; other token length checks are unchanged.
+    let first_bits = raw_bytes
+        .first_chunk::<4>()
+        .copied()
+        .map(u32::from_be_bytes);
+
     // Base32 (RFC 4648) across all 5 byte-alignment offsets on whitespace-stripped uppercase payload
-    if raw_bytes.len() >= 5 {
-        for offset in 0..5usize {
-            if let Some((lo, hi)) = base32_interior_range(raw_bytes, offset, padded, full)
+    if raw_bytes.len() >= 5
+        && let Some(first_bits) = first_bits
+    {
+        for (offset, shift) in BASE32_INTERIOR_SHIFTS.into_iter().enumerate() {
+            let prefix = base32_prefix_gram(first_bits, shift);
+            if views.f_no_ws_upper.has_gram(&prefix)
+                && let Some((lo, hi)) = base32_interior_range(raw_bytes, offset, padded, full)
                 && let Some(n) = full.get(lo..hi)
                 && let Some(pos) = gated_find(&views.no_ws_upper, &views.f_no_ws_upper, n)
             {
@@ -1661,8 +1671,9 @@ fn check_token(
     }
 
     // Base64 (standard & URL-safe) across all 3 offsets on whitespace-stripped payload (catches `\n`-wrapped Base64!)
-    if let Some(head) = raw_bytes.first_chunk::<6>() {
-        let first_bits = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    if raw_bytes.len() >= 6
+        && let Some(first_bits) = first_bits
+    {
         for (offset, shift) in BASE64_INTERIOR_SHIFTS.into_iter().enumerate() {
             for (url_safe, encoding) in [
                 (false, MatchEncoding::Base64Standard),
@@ -2560,6 +2571,21 @@ fn base64_interior_range(
     (hi - lo >= 7).then_some((lo, hi))
 }
 
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+// The first interior character starts at raw bit ceil(offset * 8 / 5) * 5 - offset * 8.
+// Shift off the bits following the first four (20-bit) characters.
+const BASE32_INTERIOR_SHIFTS: [u32; 5] = [12, 10, 8, 11, 9];
+
+fn base32_prefix_gram(first_bits: u32, shift: u32) -> [u8; GRAM_LEN] {
+    let bits = first_bits >> shift;
+    [
+        BASE32_ALPHABET[((bits >> 15) & 31) as usize],
+        BASE32_ALPHABET[((bits >> 10) & 31) as usize],
+        BASE32_ALPHABET[((bits >> 5) & 31) as usize],
+        BASE32_ALPHABET[(bits & 31) as usize],
+    ]
+}
+
 /// RFC 4648 Base32 interior range across all 5 byte-alignment offsets (`>= 7` chars).
 fn base32_interior_range(
     input: &[u8],
@@ -2591,7 +2617,6 @@ fn encode_base32(bytes: &[u8]) -> String {
 }
 
 fn encode_base32_into(bytes: &[u8], out: &mut String) {
-    const ALPHA: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     out.clear();
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -2600,11 +2625,15 @@ fn encode_base32_into(bytes: &[u8], out: &mut String) {
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            out.push(char::from(ALPHA[((buffer >> bits) & 0x1F) as usize]));
+            out.push(char::from(
+                BASE32_ALPHABET[((buffer >> bits) & 0x1F) as usize],
+            ));
         }
     }
     if bits > 0 {
-        out.push(char::from(ALPHA[((buffer << (5 - bits)) & 0x1F) as usize]));
+        out.push(char::from(
+            BASE32_ALPHABET[((buffer << (5 - bits)) & 0x1F) as usize],
+        ));
     }
 }
 
@@ -3047,6 +3076,37 @@ Carol Zhang,07030,7712,555-44-3322,(555) 881-0011,1991-07-04,987654.25,carol.che
 
     fn is_block(gate: &AirlockGate, payload: &str) -> bool {
         matches!(gate.inspect_outbound(payload), EgressVerdict::Block(_))
+    }
+
+    #[test]
+    fn base32_prefix_probe_agrees_with_full_encoder() {
+        let mut padded = Vec::new();
+        let mut full = String::new();
+        let mut state = 1_u64;
+        for len in 5..64 {
+            for _ in 0..64 {
+                let input: Vec<_> = (0..len)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        (state >> 56) as u8
+                    })
+                    .collect();
+                let first_bits = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+                for (offset, shift) in BASE32_INTERIOR_SHIFTS.into_iter().enumerate() {
+                    if let Some((lo, _)) =
+                        base32_interior_range(&input, offset, &mut padded, &mut full)
+                    {
+                        assert_eq!(
+                            base32_prefix_gram(first_bits, shift),
+                            full.as_bytes()[lo..lo + GRAM_LEN],
+                            "length {len}, offset {offset}",
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

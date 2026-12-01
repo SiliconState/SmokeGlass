@@ -10,4 +10,6 @@
 
 **Candidate #2 — Base64 prefix probe.** Baseline `58c010f`: 21.1254 ms/inspection (p25–p75 20.132–21.582), 60,001 tokens, all gates passed. Hypothesis: probing the first four characters of each existing Base64 interior against the same gram filter will avoid most full encodes and lower the median without changing verdicts. The bit arithmetic must agree with the existing encoder at all alignments and with both alphabets. The checked-in artifact must match the build. The baseline also fixed Dext's Git pathspec compatibility for `.dext/`; `.auto/log.jsonl` and `.auto/operation.lock` should not be ignored or staged in this worktree.
 
+**Result #2:** Kept `5e39946`: 15.2328 ms/inspection, 27.9% below baseline. Full checks passed, including direct equivalence against the existing Base64 encoder. Next hypothesis (#3): applying the same necessary-condition probe to Base32 will avoid five full encodes for most tokens and decrease the median again; verify against the full Base32 encoder at all five offsets.
+
 **Delegation:** Z.ai's [GLM-5.4 docs](https://docs.z.ai/guides/llm/glm-5.4.md) describe a flagship reasoning model with looped layers and tool use. Used via a read-only Dext child at `max` effort for checklist extraction only; source review, benchmark design, code changes, and keep/discard decisions stay with this session and the runtime.
