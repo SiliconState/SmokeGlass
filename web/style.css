@@ -697,6 +697,24 @@ pre,
   color: var(--block);
 }
 
+.membrane-warn {
+  background: var(--warn-bg);
+}
+
+.membrane-warn .membrane-beam {
+  width: 3px;
+  background: var(--warn);
+}
+
+.membrane-warn .membrane-dot {
+  background: var(--warn);
+  box-shadow: 0 0 10px rgba(180, 105, 14, 0.55);
+}
+
+.membrane-warn .membrane-text {
+  color: var(--warn);
+}
+
 @media (max-width: 1040px) {
   .membrane {
     border-left: 0;
@@ -828,6 +846,11 @@ pre,
   background: var(--block-bg);
 }
 
+.verdict-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
 .verdict-left {
   display: flex;
   align-items: center;
@@ -852,6 +875,11 @@ pre,
   box-shadow: 0 0 10px rgba(224, 49, 61, 0.7);
 }
 
+.verdict-warn .verdict-lamp {
+  background: var(--warn);
+  box-shadow: 0 0 10px rgba(180, 105, 14, 0.55);
+}
+
 .verdict-headline {
   font-family: var(--mono);
   font-weight: 800;
@@ -865,6 +893,10 @@ pre,
 
 .verdict-block .verdict-headline {
   color: var(--block);
+}
+
+.verdict-warn .verdict-headline {
+  color: var(--warn);
 }
 
 .verdict-sub {
@@ -909,6 +941,23 @@ pre,
   border: 1px solid var(--warn-border);
   background: var(--warn-bg);
   color: var(--warn);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ribbon-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stamp-fail {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn-border);
 }
 
 /* Prompt Strip */
@@ -1554,4 +1603,13 @@ pre,
 
 .hidden {
   display: none !important;
+}
+
+/* DEF-17: shown instead of the workbench when embedded in a foreign frame. */
+.frame-blocked {
+  max-width: 36rem;
+  margin: 15vh auto;
+  padding: 2rem;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
 }

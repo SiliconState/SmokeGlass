@@ -11,11 +11,12 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use smokeglass_core::{
-    AirlockConfig, AirlockGate, ENVELOPE_SCHEMA, EgressLogRecord, EgressPurpose, EgressVerdict,
-    FrostedEnvelope, LeakMatch, PrivacyReceipt, ProfileConfig, RawTable, ReportConfig,
-    SpindleBundleInput, SpindleOutputArtifact, SpindleTableSummary, TableProfile,
-    WORKSPACE_ENVELOPE_SCHEMA, WorkspaceEnvelope, build_spindle_bundle, generate_synthetic_table,
-    parse_csv, parse_tsv, profile_table, render_html_report, scrub_traceback, sha256_hex,
+    AirlockConfig, AirlockGate, AirlockGateSnapshot, ENVELOPE_SCHEMA, EgressLogRecord,
+    EgressPurpose, EgressVerdict, FrostedEnvelope, LeakMatch, PrivacyReceipt, ProfileConfig,
+    RawTable, ReportConfig, SpindleBundleInput, SpindleOutputArtifact, SpindleTableSummary,
+    TableProfile, WORKSPACE_ENVELOPE_SCHEMA, WorkspaceEnvelope, build_spindle_bundle,
+    generate_synthetic_table, looks_like_prompt_injection, parse_csv, parse_tsv, profile_table,
+    render_html_report, scrub_traceback, sha256_hex,
 };
 
 #[derive(Debug, Deserialize)]
@@ -53,9 +54,26 @@ enum RpcRequest {
         seed: Option<u64>,
         #[serde(default)]
         strict: Option<bool>,
+        /// When true, also return the built `AirlockGate` as a session snapshot so hosts can
+        /// inspect later payloads without re-parsing, re-profiling, and re-indexing every table.
+        #[serde(default)]
+        include_gate_snapshot: bool,
+        /// Private local text that is not part of any table (for example original header text
+        /// renamed by local sanitization); indexed into the gate, never profiled or sent.
+        #[serde(default)]
+        context_cells: Vec<String>,
     },
     InspectOutbound {
+        #[serde(default)]
         tables: Vec<TableInput>,
+        /// Session gate from `profile` (`include_gate_snapshot`); takes precedence over `tables`.
+        #[serde(default)]
+        gate_snapshot: Option<AirlockGateSnapshot>,
+        /// Flagged headers reported alongside the session gate (computed at profile time).
+        #[serde(default)]
+        flagged_headers: Option<Vec<String>>,
+        #[serde(default)]
+        context_cells: Vec<String>,
         payload: String,
         #[serde(default)]
         k_anonymity_threshold: Option<usize>,
@@ -71,7 +89,12 @@ enum RpcRequest {
         provider: Option<String>,
     },
     ScrubTraceback {
+        #[serde(default)]
         tables: Vec<TableInput>,
+        #[serde(default)]
+        gate_snapshot: Option<AirlockGateSnapshot>,
+        #[serde(default)]
+        context_cells: Vec<String>,
         raw_stderr: String,
         #[serde(default)]
         k_anonymity_threshold: Option<usize>,
@@ -101,6 +124,8 @@ enum RpcRequest {
         outputs: Vec<SpindleOutputInput>,
         #[serde(default)]
         html_report: Option<String>,
+        #[serde(default)]
+        outputs_contain_private_cells: bool,
     },
 }
 
@@ -128,8 +153,13 @@ struct ProfileResponse {
     profiles: Vec<TableProfile>,
     flagged_headers: Vec<String>,
     indexed_token_count: usize,
+    total_non_empty_cells: usize,
+    /// `AirlockGate::is_unprotected`: private cells exist but none could be indexed (fail closed).
+    unprotected: bool,
     self_check_verdict: String,
     self_check_leaks: Vec<LeakMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_snapshot: Option<AirlockGateSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +169,9 @@ struct InspectOutboundResponse {
     bytes: usize,
     sha256: String,
     indexed_token_count: usize,
+    total_non_empty_cells: usize,
+    /// `AirlockGate::is_unprotected`: private cells exist but none could be indexed (fail closed).
+    unprotected: bool,
     flagged_headers: Vec<String>,
     record: EgressLogRecord,
 }
@@ -183,6 +216,7 @@ fn build_profiles_and_gate(
     parsed: &[(String, RawTable)],
     k_threshold: usize,
     strict: bool,
+    context_cells: &[String],
 ) -> (Vec<TableProfile>, Vec<String>, AirlockGate) {
     let profile_cfg = ProfileConfig {
         k_anonymity_threshold: k_threshold.max(1),
@@ -192,6 +226,9 @@ fn build_profiles_and_gate(
     let mut flagged_headers = Vec::new();
     for (name, raw) in parsed {
         let prof = profile_table(name, raw, &profile_cfg);
+        if looks_like_prompt_injection(name) {
+            flagged_headers.push(format!("{name} (suspicious filename)"));
+        }
         for hdr in prof.flagged_headers() {
             if parsed.len() > 1 {
                 flagged_headers.push(format!("{name}::{hdr}"));
@@ -209,8 +246,30 @@ fn build_profiles_and_gate(
     let airlock_cfg = AirlockConfig {
         min_token_len: if strict { 3 } else { 4 },
     };
-    let gate = AirlockGate::from_tables(&pairs, &airlock_cfg);
+    let mut gate = AirlockGate::from_tables(&pairs, &airlock_cfg);
+    if !context_cells.is_empty() {
+        gate = gate.with_context_cells("local_context", context_cells, &airlock_cfg);
+    }
     (profiles, flagged_headers, gate)
+}
+
+/// Resolve the Airlock gate for an inspection: the session snapshot when provided (fast path),
+/// otherwise a full parse + profile + index of the supplied tables.
+fn resolve_gate(
+    tables: &[TableInput],
+    gate_snapshot: Option<AirlockGateSnapshot>,
+    k_threshold: usize,
+    strict: bool,
+    context_cells: &[String],
+) -> Result<(Vec<String>, AirlockGate), String> {
+    if let Some(snapshot) = gate_snapshot {
+        let gate = AirlockGate::from_snapshot(snapshot)?;
+        return Ok((Vec::new(), gate));
+    }
+    let parsed = parse_raw_tables(tables)?;
+    let (_, flagged_headers, gate) =
+        build_profiles_and_gate(&parsed, k_threshold, strict, context_cells);
+    Ok((flagged_headers, gate))
 }
 
 fn handle_request(raw_json: &str) -> String {
@@ -240,6 +299,8 @@ fn handle_request(raw_json: &str) -> String {
             synthetic_rows,
             seed,
             strict,
+            include_gate_snapshot,
+            context_cells,
         } => {
             let parsed = match parse_raw_tables(&tables) {
                 Ok(p) => p,
@@ -251,41 +312,58 @@ fn handle_request(raw_json: &str) -> String {
             let strict_mode = strict.unwrap_or(false);
 
             let (profiles, flagged_headers, gate) =
-                build_profiles_and_gate(&parsed, k, strict_mode);
-            let mut synthetics = Vec::with_capacity(profiles.len());
-            for (idx, prof) in profiles.iter().enumerate() {
-                let s = base_seed.wrapping_add((idx as u64).wrapping_mul(1_000_003));
-                synthetics.push(generate_synthetic_table(prof, rows, s));
+                build_profiles_and_gate(&parsed, k, strict_mode, &context_cells);
+
+            // DEF-02: Re-roll synthetic seed up to 16 times if a random placeholder ever collides
+            // with an indexed real cell (synth still reads ONLY `&TableProfile`).
+            let mut chosen = None;
+            for attempt in 0..16u64 {
+                let attempt_base = base_seed.wrapping_add(attempt.wrapping_mul(104_729));
+                let mut synthetics = Vec::with_capacity(profiles.len());
+                for (idx, prof) in profiles.iter().enumerate() {
+                    let s = attempt_base.wrapping_add((idx as u64).wrapping_mul(1_000_003));
+                    synthetics.push(generate_synthetic_table(prof, rows, s));
+                }
+
+                let (schema, val, pretty) = if profiles.len() == 1 {
+                    let env = FrostedEnvelope::from_profile(&profiles[0], &synthetics[0]);
+                    let pretty = match env.to_json_pretty() {
+                        Ok(s) => s,
+                        Err(e) => return err_json(&format!("serialize envelope: {e}")),
+                    };
+                    let val = match serde_json::to_value(&env) {
+                        Ok(v) => v,
+                        Err(e) => return err_json(&format!("value envelope: {e}")),
+                    };
+                    (ENVELOPE_SCHEMA.to_owned(), val, pretty)
+                } else {
+                    let pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
+                        profiles.iter().zip(synthetics.iter()).collect();
+                    let ws = WorkspaceEnvelope::from_profiles(&pairs);
+                    let pretty = match ws.to_json_pretty() {
+                        Ok(s) => s,
+                        Err(e) => return err_json(&format!("serialize workspace envelope: {e}")),
+                    };
+                    let val = match serde_json::to_value(&ws) {
+                        Ok(v) => v,
+                        Err(e) => return err_json(&format!("value workspace envelope: {e}")),
+                    };
+                    (WORKSPACE_ENVELOPE_SCHEMA.to_owned(), val, pretty)
+                };
+
+                let verdict = gate.inspect_outbound(&pretty);
+                let is_allow = matches!(verdict, EgressVerdict::Allow);
+                chosen = Some((schema, val, pretty, verdict));
+                if is_allow || rows == 0 {
+                    break;
+                }
             }
 
-            let (envelope_schema, envelope_val, envelope_json) = if profiles.len() == 1 {
-                let env = FrostedEnvelope::from_profile(&profiles[0], &synthetics[0]);
-                let pretty = match env.to_json_pretty() {
-                    Ok(s) => s,
-                    Err(e) => return err_json(&format!("serialize envelope: {e}")),
-                };
-                let val = match serde_json::to_value(&env) {
-                    Ok(v) => v,
-                    Err(e) => return err_json(&format!("value envelope: {e}")),
-                };
-                (ENVELOPE_SCHEMA.to_owned(), val, pretty)
-            } else {
-                let pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
-                    profiles.iter().zip(synthetics.iter()).collect();
-                let ws = WorkspaceEnvelope::from_profiles(&pairs);
-                let pretty = match ws.to_json_pretty() {
-                    Ok(s) => s,
-                    Err(e) => return err_json(&format!("serialize workspace envelope: {e}")),
-                };
-                let val = match serde_json::to_value(&ws) {
-                    Ok(v) => v,
-                    Err(e) => return err_json(&format!("value workspace envelope: {e}")),
-                };
-                (WORKSPACE_ENVELOPE_SCHEMA.to_owned(), val, pretty)
+            let Some((envelope_schema, envelope_val, envelope_json, self_verdict)) = chosen else {
+                return err_json("failed to build frosted envelope");
             };
 
-            let (self_check_verdict, self_check_leaks) = match gate.inspect_outbound(&envelope_json)
-            {
+            let (self_check_verdict, self_check_leaks) = match self_verdict {
                 EgressVerdict::Allow => ("allow".to_owned(), Vec::new()),
                 EgressVerdict::Block(leaks) => ("block".to_owned(), leaks),
             };
@@ -297,12 +375,18 @@ fn handle_request(raw_json: &str) -> String {
                 profiles,
                 flagged_headers,
                 indexed_token_count: gate.indexed_token_count(),
+                total_non_empty_cells: gate.total_non_empty_cells(),
+                unprotected: gate.is_unprotected(),
                 self_check_verdict,
                 self_check_leaks,
+                gate_snapshot: include_gate_snapshot.then(|| gate.to_snapshot()),
             })
         }
         RpcRequest::InspectOutbound {
             tables,
+            gate_snapshot,
+            flagged_headers: session_flagged_headers,
+            context_cells,
             payload,
             k_anonymity_threshold,
             strict,
@@ -311,13 +395,14 @@ fn handle_request(raw_json: &str) -> String {
             purpose,
             provider,
         } => {
-            let parsed = match parse_raw_tables(&tables) {
-                Ok(p) => p,
-                Err(msg) => return err_json(&msg),
-            };
             let k = k_anonymity_threshold.unwrap_or(5).max(1);
             let strict_mode = strict.unwrap_or(false);
-            let (_, flagged_headers, gate) = build_profiles_and_gate(&parsed, k, strict_mode);
+            let (computed_flagged, gate) =
+                match resolve_gate(&tables, gate_snapshot, k, strict_mode, &context_cells) {
+                    Ok(g) => g,
+                    Err(msg) => return err_json(&msg),
+                };
+            let flagged_headers = session_flagged_headers.unwrap_or(computed_flagged);
 
             let verdict_enum = gate.inspect_outbound(&payload);
             let record = EgressLogRecord::from_verdict(
@@ -339,23 +424,27 @@ fn handle_request(raw_json: &str) -> String {
                 bytes: payload.len(),
                 sha256: sha256_hex(payload.as_bytes()),
                 indexed_token_count: gate.indexed_token_count(),
+                total_non_empty_cells: gate.total_non_empty_cells(),
+                unprotected: gate.is_unprotected(),
                 flagged_headers,
                 record,
             })
         }
         RpcRequest::ScrubTraceback {
             tables,
+            gate_snapshot,
+            context_cells,
             raw_stderr,
             k_anonymity_threshold,
             strict,
         } => {
-            let parsed = match parse_raw_tables(&tables) {
-                Ok(p) => p,
-                Err(msg) => return err_json(&msg),
-            };
             let k = k_anonymity_threshold.unwrap_or(5).max(1);
             let strict_mode = strict.unwrap_or(false);
-            let (_, _, gate) = build_profiles_and_gate(&parsed, k, strict_mode);
+            let (_, gate) =
+                match resolve_gate(&tables, gate_snapshot, k, strict_mode, &context_cells) {
+                    Ok(g) => g,
+                    Err(msg) => return err_json(&msg),
+                };
 
             let scrubbed = scrub_traceback(&gate, &raw_stderr);
             let (verdict, leaks) = match gate.inspect_outbound(&scrubbed) {
@@ -402,6 +491,7 @@ fn handle_request(raw_json: &str) -> String {
             table_summaries,
             outputs,
             html_report,
+            outputs_contain_private_cells,
         } => {
             let artifacts: Vec<SpindleOutputArtifact> = outputs
                 .into_iter()
@@ -423,6 +513,7 @@ fn handle_request(raw_json: &str) -> String {
                 table_summaries,
                 outputs: artifacts,
                 html_report,
+                outputs_contain_private_cells,
             };
             match build_spindle_bundle(&bundle_input) {
                 Ok(zip_bytes) => {

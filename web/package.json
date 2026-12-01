@@ -7,6 +7,6 @@
   "license": "MIT",
   "scripts": {
     "build:wasm": "./build-wasm.sh",
-    "test": "node --check wasm-bridge.mjs && node --check sql-engine.mjs && node --check offline-worker.mjs && node --check app.mjs && node --test tests/smokeglass.test.mjs"
+    "test": "node --check wasm-bridge.mjs && node --check sql-engine.mjs && node --check worker-lockdown.mjs && node --check offline-worker.mjs && node --check airlock-session.mjs && node --check airlock-client.mjs && node --check airlock-worker.mjs && node --check app.mjs && node --test tests/smokeglass.test.mjs"
   }
 }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none';"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
   />
   <title>SmokeGlass: The Airlock Chamber for Blindfolded Local AI</title>
   <link
@@ -130,12 +130,12 @@
     <section class="glass-zone" aria-label="Airlock Inspector and Offline Execution Bench">
       <!-- Focal Stage Tabs -->
       <nav class="stage-tabs" role="tablist" aria-label="Workbench stages">
-        <button id="tab-airlock" type="button" class="stage-tab active" role="tab" aria-selected="true" aria-controls="view-airlock">
+        <button id="tab-airlock" type="button" class="stage-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="view-airlock">
           <span class="tab-num">01</span>
           <span class="tab-name">Through the Glass</span>
           <span class="tab-sub">What the AI Sees</span>
         </button>
-        <button id="tab-bench" type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="view-bench">
+        <button id="tab-bench" type="button" class="stage-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="view-bench">
           <span class="tab-num">02</span>
           <span class="tab-name">Offline Bench</span>
           <span id="bench-tab-sub" class="tab-sub">Local SQL &amp; Export</span>
@@ -179,9 +179,9 @@
         <div class="inspector-frame">
           <div class="inspector-toolbar">
             <div class="seg-control" role="tablist" aria-label="Inspector view">
-              <button id="subtab-silhouette" type="button" class="seg-btn active" role="tab" aria-selected="true" aria-controls="pane-silhouette">Frosted Silhouette</button>
-              <button id="subtab-wire" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="pane-wire">Exact Wire Bytes</button>
-              <button id="subtab-envelope" type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="pane-envelope">
+              <button id="subtab-silhouette" type="button" class="seg-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="pane-silhouette">Frosted Silhouette</button>
+              <button id="subtab-wire" type="button" class="seg-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="pane-wire">Exact Wire Bytes</button>
+              <button id="subtab-envelope" type="button" class="seg-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="pane-envelope">
                 Envelope JSON (<span id="envelope-schema-label">v1</span>)
               </button>
             </div>
@@ -200,7 +200,7 @@
           <!-- Sub-view B: Live Editable Wire Payload Scanned by WASM -->
           <div id="pane-wire" class="inspector-body hidden" role="tabpanel" aria-labelledby="subtab-wire">
             <p class="wire-note">
-              Every keystroke below is scanned in real time by <code>smokeglass.wasm</code> for raw, JSON-escaped, hex, Base64, and URL-encoded leaks. Try pasting any private cell from the Vault.
+              Every keystroke below is scanned in real time by <code>smokeglass.wasm</code> for raw, reformatted (numeric, date, SSN/phone, name/email sub-tokens), Unicode/JSON-escaped, hex, Base32, Base64, ROT13, and URL-encoded leaks. Try pasting any private cell from the Vault.
             </p>
             <textarea id="outbound-payload" rows="12" class="wire-editor" spellcheck="false" placeholder="Exact outbound prompt payload appears here..."></textarea>
           </div>

@@ -46,6 +46,9 @@ pub struct SpindleBundleInput {
     pub table_summaries: Vec<SpindleTableSummary>,
     pub outputs: Vec<SpindleOutputArtifact>,
     pub html_report: Option<String>,
+    /// True when Airlock inspection detected private cells inside local `outputs/` artifacts
+    /// (for example, `SELECT *` results archived into `outputs/result.csv`).
+    pub outputs_contain_private_cells: bool,
 }
 
 /// Inventory entry inside `manifest.json`.
@@ -66,6 +69,8 @@ pub struct SpindleManifest {
     pub created_utc: String,
     pub privacy_boundary: String,
     pub includes_raw_private_inputs: bool,
+    #[serde(default)]
+    pub outputs_contain_private_cells: bool,
     pub prompt: String,
     pub tables: Vec<SpindleTableSummary>,
     pub entrypoint_script: String,
@@ -151,13 +156,20 @@ pub fn build_spindle_bundle(input: &SpindleBundleInput) -> Result<Vec<u8>, Spind
         })
         .collect();
 
+    let privacy_boundary = if input.outputs_contain_private_cells {
+        "local_only_outputs_contain_private_cells"
+    } else {
+        "local_only_zero_cloud_rows"
+    };
+
     let manifest = SpindleManifest {
         schema: SPINDLE_BUNDLE_SCHEMA.to_owned(),
         producer: "smokeglass".to_owned(),
         producer_version: input.producer_version.clone(),
         created_utc: input.created_utc.clone(),
-        privacy_boundary: "local_only_zero_cloud_rows".to_owned(),
-        includes_raw_private_inputs: false,
+        privacy_boundary: privacy_boundary.to_owned(),
+        includes_raw_private_inputs: input.outputs_contain_private_cells,
+        outputs_contain_private_cells: input.outputs_contain_private_cells,
         prompt: input.prompt.clone(),
         tables: input.table_summaries.clone(),
         entrypoint_script: script_path,
@@ -240,6 +252,7 @@ mod tests {
             table_summaries: vec![],
             outputs: vec![],
             html_report: None,
+            outputs_contain_private_cells: false,
         });
         assert!(matches!(bad, Err(SpindleError::InvalidArtifactName(_))));
 
@@ -255,6 +268,7 @@ mod tests {
             table_summaries: vec![],
             outputs: vec![],
             html_report: None,
+            outputs_contain_private_cells: false,
         });
         assert!(matches!(
             raw_csv_attempt,
@@ -272,6 +286,7 @@ mod tests {
             table_summaries: vec![],
             outputs: vec![],
             html_report: None,
+            outputs_contain_private_cells: false,
         });
         assert!(matches!(
             wrong_schema_attempt,
@@ -304,6 +319,7 @@ mod tests {
                 bytes: b"dept,total\nEng,100\n".to_vec(),
             }],
             html_report: Some("<!doctype html><html></html>".to_owned()),
+            outputs_contain_private_cells: false,
         })
         .map_err(|e| e.to_string())?;
 
@@ -314,6 +330,29 @@ mod tests {
         assert!(text.contains("scripts/analysis.py"));
         assert!(text.contains("report/dashboard.html"));
         assert!(text.contains("outputs/summary.csv"));
+
+        let raw_output_bundle = build_spindle_bundle(&SpindleBundleInput {
+            producer_version: "0.1.0-alpha.0".to_owned(),
+            created_utc: "2026-11-30T00:00:00Z".to_owned(),
+            prompt: "Dump raw rows".to_owned(),
+            envelope_json: r#"{"schema":"smokeglass-envelope-v1"}"#.to_owned(),
+            script_name: "analysis.sql".to_owned(),
+            script_source: "SELECT * FROM payroll".to_owned(),
+            egress_log_ndjson: String::new(),
+            table_summaries: vec![],
+            outputs: vec![SpindleOutputArtifact {
+                name: "result.csv".to_owned(),
+                mime_type: "text/csv".to_owned(),
+                bytes: b"name,ssn\nAlice,123-45-6789\n".to_vec(),
+            }],
+            html_report: None,
+            outputs_contain_private_cells: true,
+        })
+        .map_err(|e| e.to_string())?;
+        let raw_text = String::from_utf8_lossy(&raw_output_bundle);
+        assert!(raw_text.contains("\"includes_raw_private_inputs\": true"));
+        assert!(raw_text.contains("\"outputs_contain_private_cells\": true"));
+        assert!(raw_text.contains("local_only_outputs_contain_private_cells"));
         Ok(())
     }
 }

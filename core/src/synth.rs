@@ -176,9 +176,12 @@ pub fn generate_synthetic_table(
                 }
                 ColumnType::Boolean => SyntheticValue::Bool(rng.next_u64().is_multiple_of(2)),
                 ColumnType::Date => {
+                    // Use future sentinel years (2090..=2099) so synthetic dates never collide
+                    // with real historical or current-year records.
+                    let year = 2090 + (rng.next_u64() % 10);
                     let month = (rng.next_u64() % 12) + 1;
                     let day = (rng.next_u64() % 28) + 1;
-                    SyntheticValue::Text(format!("2025-{month:02}-{day:02}"))
+                    SyntheticValue::Text(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 ColumnType::Categorical => {
                     if col.allowed_categories.is_empty() {

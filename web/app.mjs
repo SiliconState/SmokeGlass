@@ -10,8 +10,9 @@
  * - Zero external CDNs, zero localStorage writes, zero private rows ever cross the membrane.
  */
 
-import { loadSmokeglassWasm } from "./wasm-bridge.mjs";
-import { deriveSqlTableName, extractSqlCode } from "./sql-engine.mjs";
+import { compileSmokeglassModule } from "./wasm-bridge.mjs";
+import { AirlockClient } from "./airlock-client.mjs";
+import { deriveSqlTableName, extractSqlCode, rowsToCsv } from "./sql-engine.mjs";
 
 const SYNTHETIC_DEMO_TABLES = [
   {
@@ -78,8 +79,12 @@ const PROVIDER_DEFAULTS = {
 };
 
 const state = {
-  wasm: null,
+  /** @type {AirlockClient | null} async Airlock (network-locked worker, main-thread fallback) */
+  airlock: null,
   wasmReadyPromise: null,
+  profileEpoch: 0,
+  inspectInFlight: null,
+  inspectQueued: false,
   worker: null,
   workerReqId: 0,
   workerPending: new Map(),
@@ -103,7 +108,14 @@ const state = {
   inspectDebounceTimer: null,
   sqlRunEpoch: 0,
   selectedChartMetricIdx: null,
+  wireCustomized: false,
+  /** Original header/filename text renamed by local sanitization: still guarded, never sent. */
+  contextCells: [],
+  uploadErrors: [],
+  lastAutoQuestion: DEFAULT_DEMO_QUESTION,
 };
+
+const WORKER_TIMEOUT_MS = 10_000;
 
 const el = {};
 
@@ -152,25 +164,59 @@ function applyTheme(theme) {
   }
 }
 
-function setActiveStage(stage) {
+function setActiveStage(stage, { focus = false } = {}) {
   state.activeStage = stage === "bench" ? "bench" : "airlock";
   const isAirlock = state.activeStage === "airlock";
   el["tab-airlock"].classList.toggle("active", isAirlock);
   el["tab-airlock"].setAttribute("aria-selected", String(isAirlock));
+  el["tab-airlock"].tabIndex = isAirlock ? 0 : -1;
   el["tab-bench"].classList.toggle("active", !isAirlock);
   el["tab-bench"].setAttribute("aria-selected", String(!isAirlock));
+  el["tab-bench"].tabIndex = isAirlock ? -1 : 0;
   el["view-airlock"].classList.toggle("hidden", !isAirlock);
   el["view-bench"].classList.toggle("hidden", isAirlock);
+  if (focus) {
+    (isAirlock ? el["tab-airlock"] : el["tab-bench"]).focus();
+  }
 }
 
-function setActiveSubtab(sub) {
+function setActiveSubtab(sub, { focus = false } = {}) {
   state.activeSubtab = sub;
   for (const name of ["silhouette", "wire", "envelope"]) {
     const active = name === sub;
-    el[`subtab-${name}`].classList.toggle("active", active);
-    el[`subtab-${name}`].setAttribute("aria-selected", String(active));
+    const btn = el[`subtab-${name}`];
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
     el[`pane-${name}`].classList.toggle("hidden", !active);
+    if (focus && active) {
+      btn.focus();
+    }
   }
+}
+
+function bindTablistKeyboard(tabIds, onSelect) {
+  tabIds.forEach((id, idx) => {
+    el[id].addEventListener("keydown", (e) => {
+      let nextIdx = null;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabIds.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabIds.length) % tabIds.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabIds.length - 1;
+      if (nextIdx !== null) {
+        e.preventDefault();
+        onSelect(tabIds[nextIdx]);
+      }
+    });
+  });
+}
+
+function getDrawerFocusables() {
+  return Array.from(
+    el["ledger-drawer"].querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((node) => node.getClientRects().length > 0);
 }
 
 function toggleLedgerDrawer(open) {
@@ -187,6 +233,14 @@ function toggleLedgerDrawer(open) {
 
 /* ---------------- WORKER ---------------- */
 
+function rejectAllPendingWorker(error) {
+  for (const pending of state.workerPending.values()) {
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.reject(error);
+  }
+  state.workerPending.clear();
+}
+
 function initWorker() {
   try {
     const worker = new Worker(new URL("./offline-worker.mjs", import.meta.url), {
@@ -196,6 +250,7 @@ function initWorker() {
       const msg = event.data || {};
       const pending = state.workerPending.get(msg.id);
       if (!pending) return;
+      if (pending.timer) clearTimeout(pending.timer);
       state.workerPending.delete(msg.id);
       if (msg.ok) {
         pending.resolve(msg.result);
@@ -208,10 +263,7 @@ function initWorker() {
       el["worker-status"].textContent = "WORKER ERR";
       el["worker-status"].className = "telemetry-chip chip-danger";
       el["worker-probe-msg"].textContent = `Offline worker error: ${msg}`;
-      for (const pending of state.workerPending.values()) {
-        pending.reject(new Error(`Offline worker error: ${msg}`));
-      }
-      state.workerPending.clear();
+      rejectAllPendingWorker(new Error(`Offline worker error: ${msg}`));
     });
     state.worker = worker;
     el["worker-status"].textContent = "NET-LOCKED WORKER";
@@ -226,7 +278,7 @@ function initWorker() {
   }
 }
 
-function callWorker(type, payload = {}) {
+function callWorker(type, payload = {}, timeoutMs = WORKER_TIMEOUT_MS) {
   if (!state.worker) {
     return Promise.reject(
       new Error("Offline SQL worker is unavailable. Serve web/ over HTTP (e.g. http://127.0.0.1:8080/)."),
@@ -234,7 +286,23 @@ function callWorker(type, payload = {}) {
   }
   return new Promise((resolve, reject) => {
     const id = ++state.workerReqId;
-    state.workerPending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!state.workerPending.has(id)) return;
+      const timeoutErr = new Error(
+        `Offline SQL worker timed out after ${Math.round(timeoutMs / 1000)}s and was restarted.`,
+      );
+      if (state.worker) {
+        try {
+          state.worker.terminate();
+        } catch {
+          // ignore terminate failure
+        }
+        state.worker = null;
+      }
+      rejectAllPendingWorker(timeoutErr);
+      initWorker();
+    }, timeoutMs);
+    state.workerPending.set(id, { resolve, reject, timer });
     state.worker.postMessage({ id, type, ...payload });
   });
 }
@@ -304,7 +372,8 @@ function buildSqlPromptPayload(question, profileRes) {
   const systemPrompt = [
     "You are a blindfolded SQL analytics assistant. You NEVER receive real private rows,",
     "only a frosted schema envelope and synthetic placeholder rows.",
-    "Write a single read-only SQL SELECT query (using JOIN/WHERE/GROUP BY/ORDER BY/LIMIT)",
+    "Write a single read-only SQL SELECT query (JOIN/WHERE/GROUP BY/HAVING/ORDER BY/LIMIT;",
+    "non-recursive WITH CTEs, derived tables, and uncorrelated IN/scalar subqueries are supported)",
     "inside one fenced ```sql ... ``` code block.",
   ].join(" ");
 
@@ -317,18 +386,222 @@ function buildSqlPromptPayload(question, profileRes) {
   return { systemPrompt, userPrompt, combined: `${systemPrompt}\n\n${userPrompt}` };
 }
 
-function refreshProfileAndInspector({ resetPayload = true } = {}) {
-  if (!state.wasm || state.rawTables.length === 0) {
+function renderVaultWarnings(prof, opts) {
+  const box = el["header-warning"];
+  box.innerHTML = "";
+  const items = [];
+
+  if (state.uploadErrors.length > 0) {
+    items.push({
+      text: `Skipped invalid file(s): ${state.uploadErrors.join(" | ")}`,
+    });
+  }
+
+  if (prof && opts && opts.k < 3) {
+    const exposedCats = [];
+    for (const p of prof.profiles || []) {
+      for (const c of p.columns || []) {
+        if (Array.isArray(c.allowed_categories) && c.allowed_categories.length > 0) {
+          exposedCats.push(`${c.name} (${c.allowed_categories.length})`);
+        }
+      }
+    }
+    const detail =
+      exposedCats.length > 0
+        ? ` Released categories: ${exposedCats.join(", ")}.`
+        : "";
+    items.push({
+      text:
+        opts.k === 1
+          ? `LOW k-ANONYMITY WARNING (k=1): Every category value in categorical columns is released verbatim to the LLM.${detail}`
+          : `LOW k-ANONYMITY WARNING (k=${opts.k}): Rare categories appearing ${opts.k}+ times are released to the LLM.${detail}`,
+    });
+  }
+
+  if (prof && Array.isArray(prof.flagged_headers) && prof.flagged_headers.length > 0) {
+    items.push({
+      text: `SG-005 / SG-007 HEADER WARNING: Column header(s) or filename(s) resemble PII or prompt instructions: ${prof.flagged_headers.join(", ")}`,
+      actionLabel: "Sanitize Flagged Headers",
+      onAction: () => sanitizeFlaggedHeadersLocally(),
+    });
+  }
+
+  if (items.length === 0) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "ribbon-item";
+    const span = document.createElement("span");
+    span.textContent = item.text;
+    row.appendChild(span);
+    if (item.actionLabel && item.onAction) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = item.actionLabel;
+      btn.addEventListener("click", item.onAction);
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+  }
+  box.classList.remove("hidden");
+}
+
+function rowsToDelimited(headers, rows, format) {
+  if (format === "tsv") {
+    const escTsv = (v) => {
+      const s = v === null || v === undefined ? "" : String(v);
+      if (/["\t\r\n]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+    return (
+      [headers.map(escTsv).join("\t")]
+        .concat(rows.map((r) => headers.map((_, i) => escTsv(r[i] ?? "")).join("\t")))
+        .join("\n") + "\n"
+    );
+  }
+  return rowsToCsv(headers, rows);
+}
+
+function sanitizeFlaggedHeadersLocally() {
+  if (!state.profileResult || state.parsedTables.length === 0) return;
+  const profiles = state.profileResult.profiles || [];
+  const flaggedFilenames = new Set(
+    (state.profileResult.flagged_headers || [])
+      .map((h) => {
+        if (h.startsWith("filename::")) return h.slice("filename::".length);
+        if (h.endsWith(" (suspicious filename)")) {
+          return h.slice(0, -" (suspicious filename)".length);
+        }
+        return null;
+      })
+      .filter(Boolean),
+  );
+
+  const usedNames = new Set(
+    state.rawTables
+      .filter((t) => !flaggedFilenames.has(t.name))
+      .map((t) => t.name.toLowerCase()),
+  );
+  const renamedPairs = [];
+
+  let anyChanged = false;
+  state.rawTables = state.rawTables.map((raw, idx) => {
+    const parsed = state.parsedTables[idx];
+    const prof = profiles[idx];
+    if (!parsed || !prof) return raw;
+
+    let tableChanged = false;
+    let newName = raw.name;
+    if (flaggedFilenames.has(raw.name)) {
+      const ext = raw.format === "tsv" ? "tsv" : "csv";
+      let seq = idx + 1;
+      let candidate = `dataset_${seq}.${ext}`;
+      while (usedNames.has(candidate.toLowerCase())) {
+        seq += 1;
+        candidate = `dataset_${seq}.${ext}`;
+      }
+      usedNames.add(candidate.toLowerCase());
+      renamedPairs.push([raw.name, candidate]);
+      newName = candidate;
+      tableChanged = true;
+      // Keep the original filename guarded by the Airlock even though no table carries it now.
+      state.contextCells.push(raw.name);
+    }
+
+    const colProfiles = prof.columns || [];
+    const newHeaders = parsed.headers.map((h, ci) => {
+      if (colProfiles[ci]?.header_warning) {
+        tableChanged = true;
+        // The original header text (for example an account number) stays guarded as context.
+        state.contextCells.push(h);
+        return `col_${ci}`;
+      }
+      return h;
+    });
+
+    if (!tableChanged) {
+      return raw;
+    }
+    anyChanged = true;
+    const content = rowsToDelimited(newHeaders, parsed.rows, raw.format);
+    return { ...raw, name: newName, content };
+  });
+
+  if (anyChanged) {
+    // Also scrub renamed suspicious filenames from the blindfolded question prompt if present!
+    for (const [oldName, newName] of renamedPairs) {
+      if (el["question-input"].value.includes(oldName)) {
+        el["question-input"].value = el["question-input"].value.split(oldName).join(newName);
+      }
+      if (state.lastAutoQuestion && state.lastAutoQuestion.includes(oldName)) {
+        state.lastAutoQuestion = state.lastAutoQuestion.split(oldName).join(newName);
+      }
+    }
+    state.uploadErrors = [];
+    resetBenchOutputs({ clearSql: true });
+    refreshProfileAndInspector({ resetPayload: true });
+  }
+}
+
+/**
+ * Every Airlock verdict must be computed against the CURRENT vault: sync the worker session to
+ * `state.rawTables` first (a no-op when unchanged), so a send or scan can never race ahead of a
+ * table change and be checked against the previous tables.
+ */
+async function airlockInspect(payload, opts) {
+  await state.airlock.syncTables(state.rawTables, state.contextCells);
+  return state.airlock.inspect(payload, opts);
+}
+
+async function airlockScrub(rawStderr, opts) {
+  await state.airlock.syncTables(state.rawTables, state.contextCells);
+  return state.airlock.scrub(rawStderr, opts);
+}
+
+async function refreshProfileAndInspector({ resetPayload = true } = {}) {
+  // Every refresh gets an epoch; results from a superseded refresh are discarded.
+  const epoch = ++state.profileEpoch;
+  if (!state.airlock || state.rawTables.length === 0) {
     state.parsedTables = [];
     state.profileResult = null;
     state.lastInspection = null;
     state.selectedVaultIndex = 0;
+    state.wireCustomized = false;
     renderEmptyState();
+    renderVaultWarnings(null, null);
+    if (state.airlock) {
+      state.airlock.setTables([]).catch(() => {});
+    }
     return;
   }
 
+  // Fail closed while the new profile and session gate are being computed.
+  el["send-llm-btn"].disabled = true;
   const opts = getProfileOptions();
-  const parsed = state.wasm.parseTables(state.rawTables);
+  let parsed;
+  let prof;
+  try {
+    await state.airlock.syncTables(state.rawTables, state.contextCells);
+    parsed = await state.airlock.parseTables();
+    prof = await state.airlock.profile(opts);
+  } catch (err) {
+    if (epoch !== state.profileEpoch) return;
+    // Fail closed: never keep the previous tables' envelope around as if it described the vault.
+    state.profileResult = null;
+    renderInspectionError(err);
+    el["header-warning"].textContent =
+      `Airlock profiling failed: ${err && err.message ? err.message : String(err)}`;
+    el["header-warning"].classList.remove("hidden");
+    return;
+  }
+  if (epoch !== state.profileEpoch) return;
+
   const used = new Set();
   state.parsedTables = parsed.tables.map((t, idx) => {
     const base = deriveSqlTableName(t.name, idx);
@@ -343,7 +616,6 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
     state.selectedVaultIndex = 0;
   }
 
-  const prof = state.wasm.profile(state.rawTables, opts);
   state.profileResult = prof;
 
   setVaultActionButtonsDisabled(false);
@@ -356,15 +628,10 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
   el["envelope-preview"].textContent = prof.envelope_json;
   el["token-status"].innerHTML = `<strong>${prof.indexed_token_count}</strong> tokens guarded`;
 
-  if (prof.flagged_headers.length > 0) {
-    el["header-warning"].textContent =
-      `SG-005 HEADER WARNING: Column header(s) resemble PII and should be reviewed before crossing the glass: ${prof.flagged_headers.join(", ")}`;
-    el["header-warning"].classList.remove("hidden");
-  } else {
-    el["header-warning"].classList.add("hidden");
-  }
+  renderVaultWarnings(prof, opts);
 
   if (resetPayload) {
+    state.wireCustomized = false;
     const built = buildSqlPromptPayload(el["question-input"].value, prof);
     el["outbound-payload"].value = built.combined;
   }
@@ -376,7 +643,7 @@ function refreshProfileAndInspector({ resetPayload = true } = {}) {
     }
   }
 
-  inspectCurrentPayload();
+  await inspectCurrentPayload();
 }
 
 function scheduleInspectCurrentPayload() {
@@ -391,29 +658,102 @@ function scheduleInspectCurrentPayload() {
   }, 120);
 }
 
-function inspectCurrentPayload() {
+/**
+ * Re-verify the wire editor through the Airlock worker. Calls are coalesced: while one inspection
+ * is in flight, further requests only mark the wire dirty, and the loop re-inspects the latest
+ * bytes until the rendered verdict matches exactly what is in the editor. Send stays disabled
+ * until then (fail closed).
+ */
+async function inspectCurrentPayload() {
   if (state.inspectDebounceTimer) {
     clearTimeout(state.inspectDebounceTimer);
     state.inspectDebounceTimer = null;
   }
-  if (!state.wasm || state.rawTables.length === 0) {
+  if (!state.airlock || state.rawTables.length === 0) {
     return null;
   }
-  const opts = getProfileOptions();
-  const payload = el["outbound-payload"].value;
-  const inspection = state.wasm.inspectOutbound(state.rawTables, payload, {
-    k: opts.k,
-    strict: opts.strict,
-    seq: state.egressLog.length + 1,
-    purpose: "schema_prompt",
-    provider: el["llm-provider"].value,
-  });
+  el["send-llm-btn"].disabled = true;
+  if (state.inspectInFlight) {
+    state.inspectQueued = true;
+    return state.inspectInFlight;
+  }
+  const run = (async () => {
+    let latest = null;
+    do {
+      state.inspectQueued = false;
+      if (!state.airlock || state.rawTables.length === 0) break;
+      const opts = getProfileOptions();
+      const payload = el["outbound-payload"].value;
+      const epoch = state.profileEpoch;
+      let inspection;
+      try {
+        inspection = await airlockInspect(payload, {
+          k: opts.k,
+          strict: opts.strict,
+          seq: state.egressLog.length + 1,
+          purpose: "schema_prompt",
+          provider: el["llm-provider"].value,
+        });
+      } catch (err) {
+        renderInspectionError(err);
+        latest = null;
+        continue;
+      }
+      if (epoch !== state.profileEpoch || payload !== el["outbound-payload"].value) {
+        // Tables, options, or wire bytes changed while scanning: re-inspect the current state.
+        state.inspectQueued = true;
+        continue;
+      }
+      renderInspection(inspection);
+      latest = inspection;
+    } while (state.inspectQueued);
+    return latest;
+  })();
+  state.inspectInFlight = run;
+  try {
+    return await run;
+  } finally {
+    state.inspectInFlight = null;
+  }
+}
+
+function renderInspectionError(err) {
+  state.lastInspection = null;
+  el["airlock-membrane"].className = "membrane membrane-block";
+  el["membrane-label"].textContent = "AIRLOCK ERROR · SEND DISABLED";
+  el["airlock-meter"].className = "verdict-banner verdict-block";
+  el["meter-title"].textContent = "AIRLOCK UNAVAILABLE · FAIL CLOSED";
+  el["meter-detail"].textContent = `Inspection failed: ${err && err.message ? err.message : String(err)}`;
+  el["leak-details"].classList.add("hidden");
+  el["send-llm-btn"].disabled = true;
+}
+
+function renderInspection(inspection) {
   state.lastInspection = inspection;
 
   el["payload-bytes"].textContent = `${inspection.bytes.toLocaleString()} B`;
   el["payload-sha"].textContent = `SHA-256 ${inspection.sha256.slice(0, 16)}…`;
 
-  if (inspection.verdict === "allow") {
+  const totalCells =
+    inspection.total_non_empty_cells ??
+    state.profileResult?.total_non_empty_cells ??
+    0;
+  // `unprotected` comes from the Rust gate (`AirlockGate::is_unprotected`); the fallback keeps
+  // an older WASM build failing closed.
+  const unprotected =
+    inspection.verdict === "allow" &&
+    (inspection.unprotected ?? (inspection.indexed_token_count === 0 && totalCells > 0));
+
+  if (unprotected) {
+    el["airlock-membrane"].className = "membrane membrane-warn";
+    el["membrane-label"].textContent = "NOT PROTECTED · 0 TOKENS";
+    el["airlock-meter"].className = "verdict-banner verdict-warn";
+    el["meter-title"].textContent = "NOT PROTECTED · 0 GUARDED TOKENS";
+    el["meter-detail"].textContent =
+      `None of the ${totalCells.toLocaleString()} non-empty cell(s) could be indexed (values too short). Outbound cloud transmission is disabled to fail closed; enable Strict (3-char) or keep analysis offline.`;
+    el["leak-details"].classList.add("hidden");
+    el["send-llm-btn"].disabled = true;
+  } else if (inspection.verdict === "allow") {
     el["airlock-membrane"].className = "membrane membrane-allow";
     el["membrane-label"].textContent = "AIRLOCK CLEAR · 0 LEAKS";
     el["airlock-meter"].className = "verdict-banner verdict-allow";
@@ -421,15 +761,23 @@ function inspectCurrentPayload() {
     el["meter-detail"].textContent =
       `Verified ${inspection.bytes.toLocaleString()} outbound byte(s) against ${inspection.indexed_token_count} guarded private token(s).`;
     el["leak-details"].classList.add("hidden");
-    el["send-llm-btn"].disabled = state.llmInFlight;
+    el["send-llm-btn"].disabled = state.llmInFlight || !state.profileResult;
   } else {
+    const isSelfCheckCollision =
+      !state.wireCustomized &&
+      state.profileResult &&
+      state.profileResult.self_check_verdict !== "allow";
     el["airlock-membrane"].className = "membrane membrane-block";
-    el["membrane-label"].textContent = `AIRLOCK SEALED · ${inspection.leaks.length} LEAK(S)`;
+    el["membrane-label"].textContent = isSelfCheckCollision
+      ? `SELF-CHECK SEALED · ${inspection.leaks.length}`
+      : `AIRLOCK SEALED · ${inspection.leaks.length} LEAK(S)`;
     el["airlock-meter"].className = "verdict-banner verdict-block";
-    el["meter-title"].textContent =
-      `SEALED · ${inspection.leaks.length} PRIVATE LEAK(S) INTERCEPTED`;
-    el["meter-detail"].textContent =
-      "Transmission hard-blocked by Rust WASM until every private cell reference is removed.";
+    el["meter-title"].textContent = isSelfCheckCollision
+      ? `SELF-CHECK SEALED · SYNTHETIC COLLISION (${inspection.leaks.length})`
+      : `SEALED · ${inspection.leaks.length} PRIVATE LEAK(S) INTERCEPTED`;
+    el["meter-detail"].textContent = isSelfCheckCollision
+      ? "A generated synthetic placeholder collided with a real private cell. Change the Seed or set Synth rows to 0 before transmitting."
+      : "Transmission hard-blocked by Rust WASM until every private cell reference is removed.";
     renderLeakList(inspection.leaks);
     el["leak-details"].classList.remove("hidden");
     el["send-llm-btn"].disabled = true;
@@ -603,7 +951,7 @@ function renderFrostedSilhouette(prof) {
       if (col.header_warning) {
         const warnPill = document.createElement("span");
         warnPill.className = "col-warn-pill";
-        warnPill.textContent = "SG-005 PII HEADER";
+        warnPill.textContent = "SG-005/007 REVIEW HEADER";
         card.appendChild(warnPill);
       }
 
@@ -699,11 +1047,30 @@ function renderLeakList(leaks) {
   const title = document.createElement("strong");
   title.textContent = "Intercepted private token match(es):";
   const ul = document.createElement("ul");
-  for (const leak of leaks.slice(0, 12)) {
+
+  // DEF-16: Deduplicate repeated matches on the same column + encoding while preserving count and first offset.
+  const grouped = new Map();
+  for (const leak of leaks) {
+    const key = `${leak.column_index}|${leak.column_name}|${leak.encoding}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      grouped.set(key, { ...leak, count: 1 });
+    }
+  }
+  const uniqueLeaks = Array.from(grouped.values());
+  for (const leak of uniqueLeaks.slice(0, 12)) {
     const li = document.createElement("li");
+    const mult = leak.count > 1 ? ` (×${leak.count})` : "";
     li.textContent =
-      `Column "${leak.column_name}" (#${leak.column_index}) matched via ${leak.encoding} at byte ${leak.byte_offset} (${leak.token_len} B)`;
+      `Column "${leak.column_name}" (#${leak.column_index}) matched via ${leak.encoding}${mult} at byte ${leak.byte_offset} (${leak.token_len} B)`;
     ul.appendChild(li);
+  }
+  if (uniqueLeaks.length > 12) {
+    const more = document.createElement("li");
+    more.textContent = `... and ${uniqueLeaks.length - 12} more distinct column/encoding match(es).`;
+    ul.appendChild(more);
   }
   el["leak-details"].appendChild(title);
   el["leak-details"].appendChild(ul);
@@ -739,6 +1106,9 @@ function renderLedgerEntries() {
     if (rec.verdict === "block") {
       stamp.className = "stamp stamp-block";
       stamp.textContent = `BLOCK (${rec.blocked_matches || 0})`;
+    } else if (rec.verdict === "send_failed") {
+      stamp.className = "stamp stamp-fail";
+      stamp.textContent = "SEND FAILED";
     } else if (rec.purpose === "dry_run_inspection") {
       stamp.className = "stamp stamp-dry";
       stamp.textContent = "DRY-RUN";
@@ -827,7 +1197,7 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
   const serializedBody = JSON.stringify(bodyObj);
 
   const opts = getProfileOptions();
-  const inspection = state.wasm.inspectOutbound(state.rawTables, serializedBody, {
+  const inspection = await airlockInspect(serializedBody, {
     k: opts.k,
     strict: opts.strict,
     seq: state.egressLog.length + 1,
@@ -837,9 +1207,19 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
 
   if (inspection.verdict !== "allow") {
     appendEgressRecord(inspection.record);
-    inspectCurrentPayload();
+    void inspectCurrentPayload();
     throw new Error(
       `AIRLOCK SEALED outbound ${purpose} (${inspection.leaks.length} private leak(s) caught before fetch).`,
+    );
+  }
+
+  // DEF-03: Fail closed when private cells exist but none could be indexed.
+  if (
+    inspection.unprotected ??
+    (inspection.indexed_token_count === 0 && (inspection.total_non_empty_cells || 0) > 0)
+  ) {
+    throw new Error(
+      "AIRLOCK NOT PROTECTED: 0 private tokens are guarded for the loaded tables. Enable Strict (3-char) or keep analysis offline.",
     );
   }
 
@@ -854,13 +1234,20 @@ async function sendAirlockedLlmRequest(purpose, systemPrompt, userPrompt) {
     headers["Authorization"] = `Bearer ${apiKey}`;
   }
 
-  appendEgressRecord(inspection.record);
+  // DEF-15: Execute fetch BEFORE counting transmitted bytes or logging an ALLOW verdict.
+  let resp;
+  try {
+    resp = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: serializedBody,
+    });
+  } catch (networkErr) {
+    appendEgressRecord({ ...inspection.record, verdict: "send_failed" });
+    throw networkErr;
+  }
 
-  const resp = await fetch(endpoint, {
-    method: "POST",
-    headers,
-    body: serializedBody,
-  });
+  appendEgressRecord(inspection.record);
   const text = await resp.text();
   if (!resp.ok) {
     const safeErr = apiKey ? text.split(apiKey).join("<REDACTED_API_KEY>") : text;
@@ -923,12 +1310,26 @@ async function runOfflineSql() {
     }
     const rawErr = err && err.message ? err.message : String(err);
     const opts = getProfileOptions();
-    const scrubbed = state.wasm.scrubTraceback(state.rawTables, rawErr, {
-      k: opts.k,
-      strict: opts.strict,
-    });
+    let scrubbed;
+    try {
+      scrubbed = await airlockScrub(rawErr, { k: opts.k, strict: opts.strict });
+    } catch (scrubErr) {
+      // Fail closed: without a verified scrub, never offer an LLM repair turn.
+      scrubbed = {
+        scrubbed: `<error withheld: Airlock scrub unavailable (${scrubErr && scrubErr.message ? scrubErr.message : String(scrubErr)})>`,
+        verdict: "block",
+        leaks: [],
+      };
+    }
+    if (runEpoch !== state.sqlRunEpoch || state.rawTables.length === 0) {
+      return;
+    }
     state.lastQueryResult = null;
     state.lastScrubbedError = scrubbed;
+    state.selectedChartMetricIdx = null;
+    el["chart-container"].innerHTML =
+      '<div class="empty-well">Query failed offline. Fix the SQL above and re-run.</div>';
+    el["result-table-wrap"].innerHTML = "";
     el["export-csv-btn"].disabled = true;
     el["export-html-btn"].disabled = true;
     el["export-spindle-btn"].disabled = true;
@@ -1158,37 +1559,146 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function addFiles(fileList) {
-  if (!state.wasm && state.wasmReadyPromise) {
-    await state.wasmReadyPromise;
+const ALLOWED_BROWSER_EXTENSIONS = new Set(["csv", "tsv", "tab", "txt"]);
+const CLI_ONLY_EXTENSIONS = new Set(["xlsx", "xls", "xlsm", "xlsb", "ods", "pdf", "db", "sqlite", "sqlite3"]);
+
+function hasMagicPrefix(bytes, prefix) {
+  if (bytes.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (bytes[i] !== prefix[i]) return false;
   }
-  if (!state.wasm) return;
-  const prevTables = state.rawTables.slice();
-  try {
-    for (const file of fileList) {
-      const content = await file.text();
-      const ext = (file.name.split(".").pop() || "").toLowerCase();
-      const format = ext === "tsv" || ext === "tab" ? "tsv" : "csv";
-      const existingIdx = state.rawTables.findIndex((t) => t.name === file.name);
-      if (existingIdx >= 0) {
-        state.rawTables[existingIdx] = { name: file.name, format, content };
-      } else {
-        state.rawTables.push({ name: file.name, format, content });
-      }
+  return true;
+}
+
+function validateFileExtensionAndMagic(fileName, arrayBuffer) {
+  const dotIdx = fileName.lastIndexOf(".");
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx + 1).toLowerCase() : "";
+  if (ext && !ALLOWED_BROWSER_EXTENSIONS.has(ext)) {
+    if (CLI_ONLY_EXTENSIONS.has(ext)) {
+      throw new Error(
+        `unsupported file type ".${ext}" in browser edition (drop .csv/.tsv here, or use the SmokeGlass CLI for Excel/PDF/SQLite)`,
+      );
     }
-    state.repairTurnsUsed = 0;
-    refreshProfileAndInspector({ resetPayload: true });
-    resetBenchOutputs({ clearSql: false });
-  } catch (err) {
-    state.rawTables = prevTables;
-    el["header-warning"].textContent =
-      `Could not parse uploaded file: ${err && err.message ? err.message : String(err)}`;
-    el["header-warning"].classList.remove("hidden");
+    throw new Error(`unsupported file extension ".${ext}" (expected .csv, .tsv, .tab, or .txt)`);
+  }
+
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.length === 0) {
+    throw new Error("file is empty");
+  }
+  // Check magic signatures even when a non-CSV file was renamed to `.csv` or `.txt` (DEF-20).
+  if (hasMagicPrefix(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d])) {
+    throw new Error("PDF binary/document detected (use the SmokeGlass CLI `--format pdf` for PDF files)");
+  }
+  if (hasMagicPrefix(bytes, [0x50, 0x4b, 0x03, 0x04]) || hasMagicPrefix(bytes, [0x50, 0x4b, 0x05, 0x06])) {
+    throw new Error("ZIP/XLSX archive detected (use the SmokeGlass CLI for .xlsx/.ods workbooks)");
+  }
+  if (
+    hasMagicPrefix(bytes, [
+      0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+    ])
+  ) {
+    throw new Error("SQLite database detected (use the SmokeGlass CLI for .db/.sqlite files)");
+  }
+  if (hasMagicPrefix(bytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) {
+    throw new Error("legacy Excel/OLE2 binary detected (use the SmokeGlass CLI for .xls workbooks)");
+  }
+  if (
+    hasMagicPrefix(bytes, [0x89, 0x50, 0x4e, 0x47]) ||
+    hasMagicPrefix(bytes, [0xff, 0xd8, 0xff]) ||
+    hasMagicPrefix(bytes, [0x47, 0x49, 0x46, 0x38]) ||
+    hasMagicPrefix(bytes, [0x1f, 0x8b]) ||
+    hasMagicPrefix(bytes, [0x7f, 0x45, 0x4c, 0x46])
+  ) {
+    throw new Error("binary media/archive file detected, not UTF-8 CSV/TSV");
   }
 }
 
-function findPrivateProbeCell(opts) {
-  const minLen = opts.strict ? 3 : 4;
+function decodeUtf8TextFile(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.length === 0) {
+    throw new Error("file is empty");
+  }
+  const sampleLen = Math.min(bytes.length, 8192);
+  let suspiciousCtrl = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) {
+      throw new Error("appears to be binary (contains NUL bytes), not UTF-8 CSV/TSV");
+    }
+    if (b < 0x09 || (b >= 0x0e && b < 0x20)) {
+      suspiciousCtrl++;
+    }
+  }
+  if (suspiciousCtrl > 0 && suspiciousCtrl / sampleLen > 0.05) {
+    throw new Error("appears to be binary data, not UTF-8 CSV/TSV");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("invalid UTF-8 encoding (binary or unsupported file)");
+  }
+}
+
+async function addFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  if (!state.airlock && state.wasmReadyPromise) {
+    await state.wasmReadyPromise;
+  }
+  if (!state.airlock) return;
+
+  const loadedNames = [];
+  const rejectedMsgs = [];
+
+  for (const file of files) {
+    try {
+      const buf = await file.arrayBuffer();
+      validateFileExtensionAndMagic(file.name, buf);
+      const content = decodeUtf8TextFile(buf);
+      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      const format = ext === "tsv" || ext === "tab" ? "tsv" : "csv";
+      const candidate = { name: file.name, format, content };
+      // Validate each file individually so one malformed file never aborts valid files (DEF-12).
+      await state.airlock.parseTables([candidate]);
+
+      const existingIdx = state.rawTables.findIndex((t) => t.name === file.name);
+      if (existingIdx >= 0) {
+        state.rawTables[existingIdx] = candidate;
+      } else {
+        state.rawTables.push(candidate);
+      }
+      loadedNames.push(file.name);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      rejectedMsgs.push(`${file.name}: ${msg}`);
+    }
+  }
+
+  state.uploadErrors = rejectedMsgs;
+
+  if (loadedNames.length > 0) {
+    // DEF-16: Keep auto-generated prompt synchronized with currently loaded files without overwriting custom prompts.
+    const curQuestion = el["question-input"].value.trim();
+    if (!curQuestion || curQuestion === state.lastAutoQuestion || curQuestion === DEFAULT_DEMO_QUESTION) {
+      const allNames = state.rawTables.map((t) => t.name).join(", ");
+      const nextAuto = `Summarize key metrics, totals, and top groups from ${allNames}.`;
+      el["question-input"].value = nextAuto;
+      state.lastAutoQuestion = nextAuto;
+    }
+    if (el["sql-editor"].value.trim() === DEFAULT_DEMO_SQL.trim()) {
+      el["sql-editor"].value = "";
+    }
+    state.repairTurnsUsed = 0;
+    resetBenchOutputs({ clearSql: false });
+    await refreshProfileAndInspector({ resetPayload: true });
+  } else {
+    renderVaultWarnings(state.profileResult, getProfileOptions());
+  }
+}
+
+async function findPrivateProbeCell(opts) {
+  const minLen = 3;
   const highPriority = [];
   const otherCandidates = [];
   const seen = new Set();
@@ -1214,29 +1724,27 @@ function findPrivateProbeCell(opts) {
   const candidates = [...highPriority, ...otherCandidates].slice(0, 200);
   if (candidates.length === 0) return null;
 
-  const blocks = (slice) =>
-    state.wasm.inspectOutbound(state.rawTables, slice.join("\n"), {
-      k: opts.k,
-      strict: opts.strict,
-    }).verdict === "block";
+  const blocks = async (slice) =>
+    (await airlockInspect(slice.join("\n"), { k: opts.k, strict: opts.strict })).verdict ===
+    "block";
 
-  // Fast path: 1 WASM call on the highest-priority redacted cell.
-  if (blocks([candidates[0]])) return candidates[0];
+  // Fast path: 1 Airlock call on the highest-priority redacted cell.
+  if (await blocks([candidates[0]])) return candidates[0];
   if (candidates.length === 1) return null;
 
   // Batch check remaining candidates in 1 call; binary search to pinpoint one cell in O(log N).
   let lo = 1;
   let hi = candidates.length;
-  if (!blocks(candidates.slice(lo, hi))) return null;
+  if (!(await blocks(candidates.slice(lo, hi)))) return null;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (blocks(candidates.slice(lo, mid))) {
+    if (await blocks(candidates.slice(lo, mid))) {
       hi = mid;
     } else {
       lo = mid;
     }
   }
-  return blocks([candidates[lo]]) ? candidates[lo] : null;
+  return (await blocks([candidates[lo]])) ? candidates[lo] : null;
 }
 
 /* ---------------- EVENTS ---------------- */
@@ -1248,24 +1756,54 @@ function bindEvents() {
 
   el["tab-airlock"].addEventListener("click", () => setActiveStage("airlock"));
   el["tab-bench"].addEventListener("click", () => setActiveStage("bench"));
+  bindTablistKeyboard(["tab-airlock", "tab-bench"], (id) =>
+    setActiveStage(id === "tab-bench" ? "bench" : "airlock", { focus: true }),
+  );
 
   el["subtab-silhouette"].addEventListener("click", () => setActiveSubtab("silhouette"));
   el["subtab-wire"].addEventListener("click", () => setActiveSubtab("wire"));
   el["subtab-envelope"].addEventListener("click", () => setActiveSubtab("envelope"));
+  bindTablistKeyboard(["subtab-silhouette", "subtab-wire", "subtab-envelope"], (id) =>
+    setActiveSubtab(id.replace("subtab-", ""), { focus: true }),
+  );
 
   el["ledger-open-btn"].addEventListener("click", () => toggleLedgerDrawer(true));
   el["ledger-close-btn"].addEventListener("click", () => toggleLedgerDrawer(false));
   el["ledger-backdrop"].addEventListener("click", () => toggleLedgerDrawer(false));
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.ledgerOpen) {
+    if (!state.ledgerOpen) return;
+    if (e.key === "Escape") {
       toggleLedgerDrawer(false);
+      return;
+    }
+    // DEF-17: Trap Tab / Shift+Tab focus inside the modal ledger drawer while open.
+    if (e.key === "Tab") {
+      const focusables = getDrawerFocusables();
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!el["ledger-drawer"].contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
   el["browse-btn"].addEventListener("click", () => el["file-input"].click());
-  el["file-input"].addEventListener("change", (e) => {
-    if (e.target.files?.length) {
-      addFiles(e.target.files);
+  el["file-input"].addEventListener("change", async (e) => {
+    // DEF-01: Copy the live FileList BEFORE awaiting async reads or clearing input.value.
+    const picked = Array.from(e.target.files || []);
+    if (picked.length > 0) {
+      await addFiles(picked);
       e.target.value = "";
     }
   });
@@ -1279,28 +1817,38 @@ function bindEvents() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    if (e.dataTransfer?.files?.length) {
-      addFiles(e.dataTransfer.files);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length > 0) {
+      addFiles(dropped);
     }
   });
 
   el["sample-btn"].addEventListener("click", async () => {
-    if (!state.wasm && state.wasmReadyPromise) {
+    if (!state.airlock && state.wasmReadyPromise) {
       await state.wasmReadyPromise;
     }
-    if (!state.wasm) return;
+    if (!state.airlock) return;
+    state.uploadErrors = [];
     state.rawTables = SYNTHETIC_DEMO_TABLES.map((t) => ({ ...t }));
+    state.contextCells = [];
     state.selectedVaultIndex = 0;
     state.repairTurnsUsed = 0;
     el["question-input"].value = DEFAULT_DEMO_QUESTION;
+    state.lastAutoQuestion = DEFAULT_DEMO_QUESTION;
     el["sql-editor"].value = DEFAULT_DEMO_SQL;
     el["llm-status"].textContent = "";
-    refreshProfileAndInspector({ resetPayload: true });
+    await refreshProfileAndInspector({ resetPayload: true });
     await runOfflineSql();
   });
 
   el["clear-btn"].addEventListener("click", () => {
+    state.uploadErrors = [];
     state.rawTables = [];
+    state.contextCells = [];
+    if (el["question-input"].value.trim() === state.lastAutoQuestion) {
+      el["question-input"].value = "";
+      state.lastAutoQuestion = "";
+    }
     el["llm-status"].textContent = "";
     el["worker-probe-msg"].textContent =
       "Executes strictly read-only SQL against real local tables in browser RAM.";
@@ -1316,40 +1864,52 @@ function bindEvents() {
 
   el["question-input"].addEventListener("input", () => {
     if (state.profileResult) {
+      state.wireCustomized = false;
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
       el["outbound-payload"].value = built.combined;
       scheduleInspectCurrentPayload();
     }
   });
 
-  el["outbound-payload"].addEventListener("input", () => scheduleInspectCurrentPayload());
+  el["outbound-payload"].addEventListener("input", () => {
+    state.wireCustomized = true;
+    scheduleInspectCurrentPayload();
+  });
 
   el["reset-payload-btn"].addEventListener("click", () => {
     if (state.profileResult) {
+      state.wireCustomized = false;
       const built = buildSqlPromptPayload(el["question-input"].value, state.profileResult);
       el["outbound-payload"].value = built.combined;
       inspectCurrentPayload();
     }
   });
 
-  el["inject-leak-btn"].addEventListener("click", () => {
-    if (!state.wasm || state.parsedTables.length === 0) return;
+  el["inject-leak-btn"].addEventListener("click", async () => {
+    if (!state.airlock || state.parsedTables.length === 0) return;
     const opts = getProfileOptions();
-    const privateCell = findPrivateProbeCell(opts);
+    let privateCell = null;
+    try {
+      privateCell = await findPrivateProbeCell(opts);
+    } catch (err) {
+      renderInspectionError(err);
+      return;
+    }
     if (!privateCell) {
       el["meter-detail"].textContent =
         "No non-k-anonymous private cell found to inject in the first 25 rows (try increasing k or enabling Strict 3-char mode).";
       return;
     }
     setActiveSubtab("wire");
+    state.wireCustomized = true;
     const ta = el["outbound-payload"];
     const suffix = `\n\n// Simulated leak probe: ${privateCell}`;
     const selStart = ta.value.length + 2;
     ta.value += suffix;
-    inspectCurrentPayload();
     ta.focus();
     ta.setSelectionRange(selStart, ta.value.length);
     ta.scrollTop = ta.scrollHeight;
+    await inspectCurrentPayload();
   });
 
   el["copy-envelope-btn"].addEventListener("click", async () => {
@@ -1395,19 +1955,24 @@ function bindEvents() {
     }
   });
 
-  el["dry-run-log-btn"].addEventListener("click", () => {
-    if (!state.wasm || state.rawTables.length === 0) return;
+  el["dry-run-log-btn"].addEventListener("click", async () => {
+    if (!state.airlock || state.rawTables.length === 0) return;
     const opts = getProfileOptions();
-    const insp = state.wasm.inspectOutbound(state.rawTables, el["outbound-payload"].value, {
-      k: opts.k,
-      strict: opts.strict,
-      seq: state.egressLog.length + 1,
-      purpose: "dry_run_inspection",
-      provider: el["llm-provider"].value,
-    });
-    appendEgressRecord(insp.record);
-    inspectCurrentPayload();
+    try {
+      const insp = await airlockInspect(el["outbound-payload"].value, {
+        k: opts.k,
+        strict: opts.strict,
+        seq: state.egressLog.length + 1,
+        purpose: "dry_run_inspection",
+        provider: el["llm-provider"].value,
+      });
+      appendEgressRecord(insp.record);
+    } catch (err) {
+      renderInspectionError(err);
+      return;
+    }
     toggleLedgerDrawer(true);
+    await inspectCurrentPayload();
   });
 
   el["send-llm-btn"].addEventListener("click", async () => {
@@ -1512,10 +2077,10 @@ function bindEvents() {
     );
   });
 
-  el["export-html-btn"].addEventListener("click", () => {
-    if (!state.wasm || !state.lastQueryResult) return;
+  el["export-html-btn"].addEventListener("click", async () => {
+    if (!state.airlock || !state.lastQueryResult) return;
     try {
-      const { html } = state.wasm.renderReport(state.lastQueryResult.csv, {
+      const { html } = await state.airlock.renderReport(state.lastQueryResult.csv, {
         title: "Smokeglass Offline Report",
         subtitle: `Prompt: ${el["question-input"].value.trim()}`,
         privacyReceipt: buildPrivacyReceipt(),
@@ -1530,10 +2095,23 @@ function bindEvents() {
     }
   });
 
-  el["export-spindle-btn"].addEventListener("click", () => {
-    if (!state.wasm || !state.profileResult || !state.lastQueryResult) return;
+  el["export-spindle-btn"].addEventListener("click", async () => {
+    if (!state.airlock || !state.profileResult || !state.lastQueryResult) return;
     try {
-      const { html } = state.wasm.renderReport(state.lastQueryResult.csv, {
+      const opts = getProfileOptions();
+      // DEF-11: Scan exported result.csv against the local AirlockGate so manifest.json
+      // truthfully flags whether outputs/result.csv contains private cell values.
+      const csvScan = await airlockInspect(state.lastQueryResult.csv, {
+        k: opts.k,
+        strict: opts.strict,
+      });
+      const unprotected =
+        csvScan.unprotected ??
+        (csvScan.indexed_token_count === 0 && (csvScan.total_non_empty_cells || 0) > 0);
+      const outputsContainPrivateCells =
+        csvScan.verdict !== "allow" || (unprotected && state.lastQueryResult.rowCount > 0);
+
+      const { html } = await state.airlock.renderReport(state.lastQueryResult.csv, {
         title: "Smokeglass Offline Report",
         subtitle: `Prompt: ${el["question-input"].value.trim()}`,
         privacyReceipt: buildPrivacyReceipt(),
@@ -1547,7 +2125,7 @@ function bindEvents() {
         row_count_bucket: p.row_count_bucket,
         column_count: p.columns.length,
       }));
-      const bundle = state.wasm.buildSpindle({
+      const bundle = await state.airlock.buildSpindle({
         prompt: el["question-input"].value.trim(),
         envelopeJson: state.profileResult.envelope_json,
         scriptName: "analysis.sql",
@@ -1562,11 +2140,19 @@ function bindEvents() {
           },
         ],
         htmlReport: html,
+        outputsContainPrivateCells,
       });
       downloadBlob(
         new Blob([bundle.zipBytes], { type: "application/zip" }),
         "smokeglass-session.spindle",
       );
+      if (outputsContainPrivateCells) {
+        el["result-meta"].textContent =
+          "Exported .spindle (WARNING: outputs/result.csv contains private cells; manifest marked local-only)";
+      } else {
+        el["result-meta"].textContent =
+          "Exported .spindle bundle (0 private cells detected in outputs/result.csv)";
+      }
     } catch (err) {
       el["result-meta"].textContent =
         `Spindle export failed: ${err && err.message ? err.message : String(err)}`;
@@ -1574,18 +2160,57 @@ function bindEvents() {
   });
 }
 
+/**
+ * DEF-17 clickjacking fallback for static hosts (e.g. GitHub Pages) that cannot send
+ * `Content-Security-Policy: frame-ancestors 'none'` / `X-Frame-Options: DENY` response headers
+ * (browsers ignore `frame-ancestors` inside a `<meta>` CSP). If the workbench is embedded in
+ * another page it refuses to boot, so a hostile parent can never overlay or drive it.
+ */
+function isFramed() {
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Accessing a cross-origin `window.top` throws: we are definitely framed.
+    return true;
+  }
+}
+
+function renderFrameBlocked() {
+  document.body.textContent = "";
+  const box = document.createElement("main");
+  box.className = "frame-blocked";
+  const title = document.createElement("h1");
+  title.textContent = "SmokeGlass refuses to run inside a frame";
+  const msg = document.createElement("p");
+  msg.textContent =
+    "This workbench handles private data, so it only runs as a top-level page to prevent clickjacking.";
+  const link = document.createElement("a");
+  link.href = window.location.href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Open SmokeGlass in its own tab";
+  box.append(title, msg, link);
+  document.body.appendChild(box);
+}
+
 async function boot() {
+  if (isFramed()) {
+    renderFrameBlocked();
+    return;
+  }
   initDomRefs();
   applyTheme("light");
   initWorker();
   bindEvents();
 
-  state.wasmReadyPromise = loadSmokeglassWasm()
-    .then((wasm) => {
-      state.wasm = wasm;
-      el["wasm-status"].textContent = "RUST WASM READY";
+  state.wasmReadyPromise = compileSmokeglassModule()
+    .then((wasmModule) => AirlockClient.create({ wasmModule }))
+    .then((airlock) => {
+      state.airlock = airlock;
+      el["wasm-status"].textContent =
+        airlock.mode === "worker" ? "RUST WASM READY · AIRLOCK WORKER" : "RUST WASM READY · MAIN THREAD";
       el["wasm-status"].className = "telemetry-chip chip-ok";
-      return wasm;
+      return airlock;
     })
     .catch((err) => {
       el["wasm-status"].textContent = "WASM FAILED";
