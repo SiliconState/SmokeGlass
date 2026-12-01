@@ -756,6 +756,10 @@ impl AirlockGate {
             }
         }
 
+        // Membership is only needed during the cell walk. Free it before the final vectors
+        // are allocated so both representations don't contribute to the build peak.
+        drop(processed_cells);
+
         // Sort longest tokens first so traceback scrubbing replaces full values before substrings.
         let mut tokens: Vec<IndexedToken> = seen.into_values().collect();
         // Keys are unique (deduplicated by lowercase), so an unstable sort is fully deterministic.
