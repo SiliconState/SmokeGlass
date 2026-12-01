@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import sys
 
-root = Path.cwd()
+root = Path(sys.argv[2]).resolve()
 work = Path(sys.argv[1]).resolve()
 work.mkdir(parents=True, exist_ok=True)
 

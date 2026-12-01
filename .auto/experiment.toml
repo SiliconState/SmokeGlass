@@ -1,6 +1,6 @@
 [measure]
-argv = ["bash", ".auto/measure-browser-session.sh"]
-timeout_seconds = 150
+argv = ["bash", ".auto/measure-browser-memory.sh"]
+timeout_seconds = 210
 
 [checks]
 argv = ["bash", ".auto/check-inspect.sh"]

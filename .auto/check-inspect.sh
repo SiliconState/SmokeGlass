@@ -8,6 +8,8 @@ node --check .auto/browser-inspect-run.mjs
 node --check .auto/browser-inspect-page.mjs
 node --check .auto/browser-session-page.mjs
 node --check .auto/browser-fixture.mjs
+node --check .auto/browser-memory-page.mjs
+node --check .auto/browser-process-memory.mjs
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo check --locked -p smokeglass-core --target wasm32-unknown-unknown

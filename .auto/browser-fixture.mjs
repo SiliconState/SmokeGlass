@@ -36,9 +36,9 @@ export function quantile(values, q) {
 }
 export const median = (values) => quantile(values, 0.5);
 
-export function makeTables() {
+export function makeTables(rowCount = 20_000) {
   const lines = ['record_ref,charge,memo'];
-  for (let i = 0; i < 20_000; i++) {
+  for (let i = 0; i < rowCount; i++) {
     const ref = (Math.imul(i, 0x9e3779b9) >>> 0).toString(16).toUpperCase().padStart(8, '0');
     const label = i % 7 === 0 ? 'révision' : 'review';
     lines.push(`SG-Z${ref},${743 + i * 3}.${String((i * 11) % 100).padStart(2, '0')},${label} batch ${i * 19} remarks`);
