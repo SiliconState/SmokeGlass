@@ -4,7 +4,8 @@ import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
 
-const [probeWeb, probeWasm] = process.argv.slice(2);
+const [probeWeb, probeWasm, operation] = process.argv.slice(2);
+const compare = operation === '--compare';
 if (!probeWeb || !probeWasm) throw new Error('Expected instrumented JS root and WASM path');
 const chrome = process.env.CHROME_BIN || 'google-chrome';
 console.log(execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim());
@@ -12,16 +13,37 @@ console.log(execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 500
 // Serve only the files needed by the benchmark. Never serve the worktree, .git, fixtures, or logs.
 const assets = new Map([
   ['/', ['.auto/browser-inspect.html', 'text/html; charset=utf-8']],
-  ['/bench.mjs', ['.auto/browser-inspect-page.mjs', 'text/javascript; charset=utf-8']],
+  ['/fixture.mjs', ['.auto/browser-fixture.mjs', 'text/javascript; charset=utf-8']],
+  ['/bench.mjs', [compare ? '.auto/browser-session-page.mjs' : '.auto/browser-inspect-page.mjs', 'text/javascript; charset=utf-8']],
 ]);
 for (const mode of ['prod', 'probe']) {
   for (const file of ['airlock-client.mjs', 'airlock-session.mjs', 'airlock-worker.mjs', 'worker-lockdown.mjs', 'wasm-bridge.mjs']) {
-    const instrumented = mode === 'probe' && ['airlock-worker.mjs', 'wasm-bridge.mjs'].includes(file);
-    assets.set(`/${mode}/${file}`, [resolve(instrumented ? probeWeb : 'web', file), 'text/javascript; charset=utf-8']);
+    const fromProbe = mode === 'probe' && (compare || ['airlock-worker.mjs', 'wasm-bridge.mjs'].includes(file));
+    assets.set(`/${mode}/${file}`, [resolve(fromProbe ? probeWeb : 'web', file), 'text/javascript; charset=utf-8']);
   }
   assets.set(`/${mode}/wasm/smokeglass.wasm`, [mode === 'probe' ? probeWasm : 'web/wasm/smokeglass.wasm', 'application/wasm']);
 }
-for (const [url, [path, type]] of assets) assets.set(url, [await readFile(path), type]);
+for (const [url, [path, type]] of assets) {
+  let content = await readFile(path);
+  if (compare && url.endsWith('/airlock-worker.mjs')) {
+    const source = content.toString('utf8');
+    const marker = '      if (!SESSION_METHODS.has(method)) {';
+    if (source.split(marker).length !== 2) throw new Error('Missing worker measurement marker');
+    // Read sizes, never private values. Excludes transient allocations, JS object metadata and
+    // engine overhead. WASM linear memory is capacity, not physical resident memory.
+    content = source.replace(marker, `      if (method === "benchRetained") {
+        const gate = session.gate;
+        self.postMessage({ id, ok: true, result: {
+          snapshotUtf16Units: gate?.json?.length ?? 0,
+          snapshotUtf8Bytes: gate?.snapshotBytes?.byteLength ?? 0,
+          linearMemoryBytes: gate?.rpc?.linearMemoryBytes ?? 0,
+        } });
+        return;
+      }
+${marker}`);
+  }
+  assets.set(url, [content, type]);
+}
 
 let submit;
 const report = new Promise((resolveReport) => { submit = resolveReport; });

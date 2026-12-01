@@ -1,56 +1,14 @@
 import { AirlockClient } from '/prod/airlock-client.mjs';
 import { compileSmokeglassModule } from '/prod/wasm-bridge.mjs';
 
-const rows = 20_000;
+import { makeTables, opts, workloads, verify, assert, quantile, median } from '/fixture.mjs';
+
 const samples = 15;
 const warmups = 4;
-const opts = { seq: 1, timestampUtc: '2026-01-01T00:00:00Z', provider: 'benchmark' };
-const prefix = 'Analyze totals by month. Local reference: ';
-const workloads = {
-  prompt: { text: 'Summarize the count and average charge by reporting period. Use read-only SQL. Columns: record_ref, charge, memo. Skip blank entries.' },
-  encoded: { text: `${prefix}WFJRNzQ4cHZ4. Return the summary only.`, encoding: 'base64_standard' },
-  export: { text: `report_period,count,status\n${'quarterly,2,summary pending\n'.repeat(9360)}` },
-};
-const bytes = (text) => new TextEncoder().encode(text).length;
-for (const workload of Object.values(workloads)) {
-  workload.bytes = bytes(workload.text);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(workload.text));
-  workload.sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
-function assert(ok, message) {
-  if (!ok) throw new Error(message);
-}
-
-function verify(result, workload) {
-  const expected = workload.encoding ? 'block' : 'allow';
-  assert(result.verdict === expected && result.unprotected === false, `Expected protected ${expected} verdict`);
-  assert(result.bytes === workload.bytes && result.sha256 === workload.sha256, 'Unexpected scanned bytes or digest');
-  assert(result.record?.verdict === expected && result.record?.sha256 === workload.sha256, 'Unexpected audit record');
-  if (workload.encoding) {
-    assert(result.leaks.length === 1 && result.leaks[0].encoding === workload.encoding && result.leaks[0].byte_offset === bytes(prefix.replaceAll(' ', '')), 'Wrong encoding or normalized byte offset');
-    assert(!('inspected_text' in result.record), 'Blocked record included inspected text');
-  } else {
-    assert(result.leaks.length === 0 && result.record.inspected_text === workload.text, 'Wrong allow metadata');
-  }
-}
-
-function quantile(values, q) {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor((sorted.length - 1) * q)];
-}
-const median = (values) => quantile(values, 0.5);
 const phases = ['utf8', 'instance', 'read', 'parse', 'restore', 'scan', 'worker_rtt', 'other'];
 
 async function benchmark() {
-  const lines = ['record_ref,charge,memo'];
-  for (let i = 0; i < rows; i++) {
-    const ref = (Math.imul(i, 0x9e3779b9) >>> 0).toString(16).toUpperCase().padStart(8, '0');
-    const label = i % 7 === 0 ? 'révision' : 'review';
-    lines.push(`SG-Z${ref},${743 + i * 3}.${String((i * 11) % 100).padStart(2, '0')},${label} batch ${i * 19} remarks`);
-  }
-  lines.push('XRQ748pvx,,');
-  const tables = [{ name: 'synthetic.csv', format: 'csv', content: lines.join('\n') }];
+  const tables = makeTables();
   const compileStart = performance.now();
   const prodModule = await compileSmokeglassModule();
   const coldModuleMs = performance.now() - compileStart;
@@ -103,7 +61,7 @@ async function benchmark() {
       snapshot_utf16_units: snapshotChars,
       prompt_rpc_utf8_bytes: promptRpcBytes,
     };
-    const summary = [`${rows + 1} synthetic rows; ${prof.indexed_token_count} tokens; ${samples} samples per workload per build`];
+    const summary = [`20,001 synthetic rows; ${prof.indexed_token_count} tokens; ${samples} samples per workload per build`];
     for (const [name, series] of Object.entries(measurements)) {
       const stats = (key) => median(series.map((entry) => entry[key]));
       metrics[`browser_${name}_ms`] = stats('prodMs');

@@ -22,8 +22,26 @@
 
 ## Segment 1: browser worker latency attribution
 
-**Goal and metric:** Measure, not change, the browser inspection path. Lower-is-better `browser_prompt_ms` is the median round-trip from `AirlockClient.inspect` to its resolved production worker response. Use headless Chrome, actual shipped JS and WASM, 20,001 synthetic rows with 60,001 indexed tokens, one established session, sequential requests, 4 warmups and 15 measured samples per scenario: clean short prompt (primary), Base64-blocked prompt, clean ~247 KiB CSV export. Excludes UI debounce/rendering, concurrency, and table changes; capture first module fetch+compile, worker init, and profile/cache separately. Two runs with unchanged product and probe code, fresh Chrome profile each time.
+**Goal and metric:** Measure, not change, the browser inspection path. Lower-is-better `browser_prompt_ms` is the median round-trip from `AirlockClient.inspect` to its resolved production worker response. Use headless Chrome, actual shipped JS and WASM, 20,001 synthetic rows with 60,001 indexed tokens, one established session, sequential requests, 4 warmups and 15 measured samples per scenario: clean short prompt (primary), Base64-blocked prompt, clean ~256 KiB CSV export. Excludes UI debounce/rendering, concurrency, and table changes; capture first module fetch+compile, worker init, and profile/cache separately. Two runs with unchanged product and probe code, fresh Chrome profile each time.
 
 **Phase attribution:** Compare each response, including verdict, audit record and byte offsets, with a sibling worker using a measurement-only staged build under ignored `target/`. Measure UTF-8 encoding, fresh WASM instantiation, WASI stdin transfer/read, Rust JSON deserialization, gate restoration, and scanning separately. Worker round-trip residual includes scheduling, message cloning, and bookkeeping, not just cloning. Snapshot is already cached as JSON in the worker; it does not travel through `postMessage`. The combined input/restore timing includes the entire request, not a snapshot-only subtraction. Phase medians need not sum to the overall median. No production changes, no real data, no external services; only allowlisted assets are served on loopback.
 
-**Falsifiable hypothesis:** On short prompts, re-feeding and rebuilding the cached snapshot takes more time than scanning and fresh WASM instantiation combined. Run the same pinned benchmark twice before reporting the strongest next optimization.
+**Hypothesis supported:** On short prompts, re-feeding and rebuilding the cached snapshot takes more time than scanning and fresh WASM instantiation combined. Two runs on headless Chrome 153.0.8010.52 (runs #6–7, `b322f1c`) returned 30.2–31.2 ms clean prompt, 30.6–31.3 ms Base64-blocked prompt, and 38.6–39.5 ms clean export. All repository checks passed, and production replies matched the instrumented replies exactly (apart from their timing field).
+
+| Phase (clean prompt, per-run medians) | Time |
+|---|---|
+| Encode 2,131,394-byte RPC as UTF-8 | 6.5–6.6 ms |
+| Transfer to WASM and read stdin | 2.2 ms |
+| Deserialize RPC JSON | 8.4–8.6 ms |
+| Reconstruct `AirlockGate` from snapshot | 5.9 ms |
+| Inspect payload | 5.4 ms |
+| Instantiate already-compiled WASM | 0.1 ms |
+| Worker round-trip outside session call | 0.3 ms |
+
+For cold setup, module fetch/compile was 4.3–5.2 ms, worker init 8.2–8.3 ms, and profile + initial snapshot/cache construction 132.2–139.6 ms (separate, one observation per run). The export scanner took 11.3–11.4 ms. These figures describe one synthetic table mix, local Chrome, and the worker API boundary, not UI keystroke-to-render timing.
+
+**Next optimization:** Target per-request snapshot encoding, parsing, and reconstruction, not fresh instance creation. Test a session-scoped gate retained only in the network-locked browser worker, with an explicit comparison against caching UTF-8 input alone. Preserve fail-closed behavior, table/context and `(k, strict)` invalidation, worker restart/replay, fallback behavior, and exact verdict/audit parity. Measure time to first usable gate and retained memory as countermetrics before adopting any long-lived WASM state.
+
+## Segment 2: avoid repeated snapshot work
+
+Pin the shipped `b322f1c` JS and WASM as an interleaved Chrome control; compare full replies, including audit records, and verify context/option invalidation, restart replay, and no-table and unprotected states. Score the median warm clean-prompt round trip (`browser_prompt_ms`, lower is better); also record blocked and export latencies, time from ready worker + loaded tables to first verdict, profile time, and directly reachable gate representations and linear memory capacity (not RSS). Keep the old stateless main-thread fallback and network boundary. Try UTF-8 snapshot caching first, then a worker-only in-memory gate. Core matching and audit rules must not change.
