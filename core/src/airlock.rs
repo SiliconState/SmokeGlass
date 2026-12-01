@@ -1370,12 +1370,14 @@ impl GramFilter {
         if nb.len() < GRAM_LEN || self.bits.is_empty() {
             return true;
         }
-        nb.windows(GRAM_LEN).all(|w| {
-            let slot = gram_slot(w, self.shift);
-            self.bits
-                .get(slot >> 6)
-                .is_some_and(|word| word & (1u64 << (slot & 63)) != 0)
-        })
+        nb.windows(GRAM_LEN).all(|w| self.has_gram(w))
+    }
+
+    fn has_gram(&self, gram: &[u8]) -> bool {
+        let slot = gram_slot(gram, self.shift);
+        self.bits
+            .get(slot >> 6)
+            .is_none_or(|word| word & (1u64 << (slot & 63)) != 0)
     }
 }
 
@@ -1659,14 +1661,18 @@ fn check_token(
     }
 
     // Base64 (standard & URL-safe) across all 3 offsets on whitespace-stripped payload (catches `\n`-wrapped Base64!)
-    if raw_bytes.len() >= 6 {
-        for offset in 0..3usize {
+    if let Some(head) = raw_bytes.first_chunk::<6>() {
+        let first_bits = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        for (offset, shift) in BASE64_INTERIOR_SHIFTS.into_iter().enumerate() {
             for (url_safe, encoding) in [
                 (false, MatchEncoding::Base64Standard),
                 (true, MatchEncoding::Base64UrlSafe),
             ] {
-                if let Some((lo, hi)) =
-                    base64_interior_range(raw_bytes, offset, url_safe, padded, full)
+                // A missing prefix gram proves the original interior search cannot match.
+                let prefix = base64_prefix_gram(first_bits, shift, url_safe);
+                if views.f_no_ws.has_gram(&prefix)
+                    && let Some((lo, hi)) =
+                        base64_interior_range(raw_bytes, offset, url_safe, padded, full)
                     && let Some(n) = full.get(lo..hi)
                     && let Some(pos) = gated_find(&views.no_ws, &views.f_no_ws, n)
                 {
@@ -2505,6 +2511,21 @@ fn replace_word_case_insensitive(haystack: &str, needle_lower: &str, replacement
     out
 }
 
+// Interior groups begin at raw bit 0, 4, or 2, after dropping 0, 2, or 3 padded
+// Base64 characters respectively. Four groups take 24 bits out of the first 32.
+const BASE64_INTERIOR_SHIFTS: [u32; 3] = [8, 4, 6];
+
+fn base64_prefix_gram(first_bits: u32, shift: u32, url_safe: bool) -> [u8; GRAM_LEN] {
+    let alphabet = base64_alphabet(url_safe);
+    let bits = first_bits >> shift;
+    [
+        alphabet[((bits >> 18) & 63) as usize],
+        alphabet[((bits >> 12) & 63) as usize],
+        alphabet[((bits >> 6) & 63) as usize],
+        alphabet[(bits & 63) as usize],
+    ]
+}
+
 /// Encode `input` shifted by `offset` zero bytes into `full` and return the byte range of the
 /// alignment-independent interior Base64 characters (`>= 7` chars), or `None` if too short.
 fn base64_interior_range(
@@ -2622,11 +2643,14 @@ fn encode_base64(bytes: &[u8], url_safe: bool) -> String {
     out
 }
 
-fn encode_base64_into(bytes: &[u8], url_safe: bool, out: &mut String) {
+fn base64_alphabet(url_safe: bool) -> &'static [u8; 64] {
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let alphabet = if url_safe { URL } else { STD };
+    if url_safe { URL } else { STD }
+}
 
+fn encode_base64_into(bytes: &[u8], url_safe: bool, out: &mut String) {
+    let alphabet = base64_alphabet(url_safe);
     out.clear();
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0];
@@ -3023,6 +3047,39 @@ Carol Zhang,07030,7712,555-44-3322,(555) 881-0011,1991-07-04,987654.25,carol.che
 
     fn is_block(gate: &AirlockGate, payload: &str) -> bool {
         matches!(gate.inspect_outbound(payload), EgressVerdict::Block(_))
+    }
+
+    #[test]
+    fn base64_prefix_probe_agrees_with_full_encoder() {
+        let mut padded = Vec::new();
+        let mut full = String::new();
+        let mut state = 1_u64;
+        for len in 6..64 {
+            for _ in 0..64 {
+                let input: Vec<_> = (0..len)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        (state >> 56) as u8
+                    })
+                    .collect();
+                let first_bits = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+                for (offset, shift) in BASE64_INTERIOR_SHIFTS.into_iter().enumerate() {
+                    for url_safe in [false, true] {
+                        if let Some((lo, _)) =
+                            base64_interior_range(&input, offset, url_safe, &mut padded, &mut full)
+                        {
+                            assert_eq!(
+                                base64_prefix_gram(first_bits, shift, url_safe),
+                                full.as_bytes()[lo..lo + GRAM_LEN],
+                                "length {len}, offset {offset}, url_safe {url_safe}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
