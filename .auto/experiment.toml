@@ -1,5 +1,5 @@
 [measure]
-argv = ["bash", ".auto/measure-browser-memory.sh"]
+argv = ["bash", ".auto/measure-browser-alloc.sh"]
 timeout_seconds = 210
 
 [checks]

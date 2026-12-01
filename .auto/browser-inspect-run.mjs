@@ -8,7 +8,8 @@ import { monitorRendererMemory } from './browser-process-memory.mjs';
 const [probeWeb, probeWasm, operation, referenceWeb] = process.argv.slice(2);
 const compare = operation === '--compare';
 const stress = operation === '--memory';
-const primaryMetric = stress ? 'renderer_peak_mib' : 'browser_prompt_ms';
+const allocation = operation === '--allocation';
+const primaryMetric = allocation ? 'build_peak_mib' : stress ? 'renderer_peak_mib' : 'browser_prompt_ms';
 if (!probeWeb || !probeWasm) throw new Error('Expected instrumented JS root and WASM path');
 const chrome = process.env.CHROME_BIN || 'google-chrome';
 console.log(execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim());
@@ -17,7 +18,7 @@ console.log(execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 500
 const assets = new Map([
   ['/', ['.auto/browser-inspect.html', 'text/html; charset=utf-8']],
   ['/fixture.mjs', ['.auto/browser-fixture.mjs', 'text/javascript; charset=utf-8']],
-  ['/bench.mjs', [stress ? '.auto/browser-memory-page.mjs' : compare ? '.auto/browser-session-page.mjs' : '.auto/browser-inspect-page.mjs', 'text/javascript; charset=utf-8']],
+  ['/bench.mjs', [allocation ? '.auto/browser-alloc-page.mjs' : stress ? '.auto/browser-memory-page.mjs' : compare ? '.auto/browser-session-page.mjs' : '.auto/browser-inspect-page.mjs', 'text/javascript; charset=utf-8']],
 ]);
 for (const mode of stress ? ['prod'] : ['prod', 'probe']) {
   for (const file of ['airlock-client.mjs', 'airlock-session.mjs', 'airlock-worker.mjs', 'worker-lockdown.mjs', 'wasm-bridge.mjs']) {
@@ -28,6 +29,37 @@ for (const mode of stress ? ['prod'] : ['prod', 'probe']) {
 }
 for (const [url, [path, type]] of assets) {
   let content = await readFile(path);
+  if (allocation && url === '/probe/wasm-bridge.mjs') {
+    const source = content.toString('utf8');
+    const marks = [
+      ['function createWasmRpc(wasmModule, persistent) {', `export let lastAllocStats;
+function createWasmRpc(wasmModule, persistent) {
+  const phases = [];
+  const sample = () => [Number(instance.exports.bench_live.value), Number(instance.exports.bench_peak.value)];
+  const resetPeak = () => { instance.exports.bench_peak.value = instance.exports.bench_live.value; };`],
+      ['    sched_yield() {', '    sched_yield() {\n      phases.push(sample());\n      resetPeak();'],
+      ['    run(request) {', '    run(request) {\n      phases.length = 0;\n      const before = sample()[0];\n      resetPeak();'],
+      ['      } finally {\n        stdinBytes = null;', `      } finally {
+        lastAllocStats = { before, phases: [...phases, sample()], capacity: memory.buffer.byteLength };
+        stdinBytes = null;`],
+    ];
+    content = source;
+    for (const [marker, replacement] of marks) {
+      if (content.split(marker).length !== 2) throw new Error('Missing allocation bridge marker');
+      content = content.replace(marker, replacement);
+    }
+  }
+  if (allocation && url === '/probe/airlock-worker.mjs') {
+    const source = content.toString('utf8');
+    const marker = '      if (!SESSION_METHODS.has(method)) {';
+    if (source.split(marker).length !== 2) throw new Error('Missing allocation worker marker');
+    content = `import { lastAllocStats } from './wasm-bridge.mjs';\n${source.replace(marker, `      if (method === 'benchAllocStats' || method === 'benchDropGate') {
+        if (method === 'benchDropGate') session.gate.rpc.run({ op: 'bench_drop_gate' });
+        self.postMessage({ id, ok: true, result: lastAllocStats });
+        return;
+      }
+${marker}`)}`;
+  }
   if (stress && url.endsWith('/wasm-bridge.mjs')) {
     const source = content.toString('utf8');
     const marker = 'const stdoutText = decodeChunks(stdoutChunks);';
