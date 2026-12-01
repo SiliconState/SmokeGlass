@@ -854,6 +854,37 @@ test("Session Airlock gate: identical verdicts to a full rebuild, cached per opt
   assert.ok(!/\bfetch\(/.test(workerSrc), "airlock worker must never fetch");
 });
 
+test("Worker-local WASM gate matches snapshot replies and drops an invalid instance", async () => {
+  const wasm = await loadSmokeglassWasm();
+  assert.equal(wasm.supportsWorkerGate(), true);
+  const retained = new AirlockSession(wasm, { retainWorkerGate: true });
+  const snapshot = new AirlockSession(wasm);
+  const tables = [{ name: "synthetic.csv", content: "memo,charge\nQuartzAnchor,4820.50\nTungstenCrème,3541.25\n" }];
+  for (const session of [retained, snapshot]) session.setTables(tables, ["MarbleArchive"]);
+  const opts = { k: 2, strict: true, timestampUtc: "2026-01-01T00:00:00Z" };
+  assert.deepEqual(retained.profile(opts), snapshot.profile(opts));
+  const rpc = retained.gate.rpc;
+  assert.ok(rpc);
+  assert.equal(retained.gate.json, undefined);
+  assert.equal(snapshot.gate.rpc, undefined);
+  assert.throws(() => wasm.inspectOutbound([], "QuartzAnchor", { ...opts, k: 5, gateRpc: rpc }), /options do not match/);
+  assert.throws(() => wasm.inspectOutbound([], "QuartzAnchor", { ...opts, gateRpc: wasm.createWorkerGateRpc() }), /no Airlock gate retained/);
+  for (const payload of ["QuartzAnchor", "TungstenCreme", "4,820.50", "MarbleArchive", "Count entries"]) {
+    assert.deepEqual(retained.inspect(payload, opts), snapshot.inspect(payload, opts));
+  }
+  const stderr = "ValueError: invalid value 'QuartzAnchor'";
+  assert.deepEqual(retained.scrub(stderr, opts), snapshot.scrub(stderr, opts));
+  assert.equal(retained.gate.rpc, rpc);
+  assert.equal(retained.gateBuilds, 1);
+  assert.throws(() => retained.inspect("QuartzAnchor", { ...opts, purpose: "invalid" }), /invalid RPC JSON/);
+  assert.equal(retained.gate, null);
+  assert.equal(retained.inspect("QuartzAnchor", opts).verdict, "block");
+  assert.notEqual(retained.gate.rpc, rpc);
+  retained.setTables([{ name: "empty.csv", content: "" }]);
+  assert.throws(() => retained.inspect("QuartzAnchor", opts), /failed to parse/);
+  assert.equal(retained.gate, null);
+});
+
 test("SQL engine: CTEs, derived tables, and uncorrelated subqueries stay read-only", () => {
   const tables = [
     {

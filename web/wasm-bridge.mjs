@@ -65,18 +65,20 @@ export async function compileSmokeglassModule(wasmUrl = new URL("./wasm/smokegla
 }
 
 /**
- * Execute one JSON-over-stdio RPC call against a fresh `smokeglass.wasm` instance.
- * Each invocation gets a fresh linear memory so zero private data persists across calls.
+ * Runs JSON-over-stdio against fresh linear memory; only the locked worker uses the private
+ * session entry point to keep a gate across requests.
  *
  * @param {WebAssembly.Module} wasmModule
- * @param {Record<string, unknown> | string | Uint8Array[]} request request object, JSON text, or UTF-8 parts
+ * @param {Record<string, unknown> | string} request request object, or pre-serialized JSON text
  * @returns {any}
  */
 export function runWasmRpcSync(wasmModule, request) {
-  const stdinParts = Array.isArray(request) ? request : [
-    textEncoder.encode(typeof request === "string" ? request : JSON.stringify(request)),
-  ];
-  let stdinPart = 0;
+  return createWasmRpc(wasmModule, false).run(request);
+}
+
+// Session mode is used only by the network-locked worker, for one table/context/options key.
+function createWasmRpc(wasmModule, persistent) {
+  let stdinBytes = null;
   let stdinOffset = 0;
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -104,19 +106,14 @@ export function runWasmRpcSync(wasmModule, request) {
       for (let i = 0; i < iovsLen; i++) {
         const bufPtr = view.getUint32(iovsPtr + i * 8, true);
         const bufLen = view.getUint32(iovsPtr + i * 8 + 4, true);
-        let written = 0;
-        while (written < bufLen && stdinPart < stdinParts.length) {
-          const part = stdinParts[stdinPart];
-          const toCopy = Math.min(bufLen - written, part.length - stdinOffset);
-          mem.set(part.subarray(stdinOffset, stdinOffset + toCopy), bufPtr + written);
-          stdinOffset += toCopy;
-          written += toCopy;
-          if (stdinOffset === part.length) {
-            stdinPart += 1;
-            stdinOffset = 0;
-          }
+        const remaining = stdinBytes.length - stdinOffset;
+        if (remaining <= 0) {
+          break;
         }
-        totalRead += written;
+        const toCopy = Math.min(bufLen, remaining);
+        mem.set(stdinBytes.subarray(stdinOffset, stdinOffset + toCopy), bufPtr);
+        stdinOffset += toCopy;
+        totalRead += toCopy;
       }
 
       view.setUint32(nreadPtr, totalRead, true);
@@ -163,32 +160,40 @@ export function runWasmRpcSync(wasmModule, request) {
   });
   memory = instance.exports.memory;
 
-  let exitCode = 0;
-  try {
-    instance.exports._start();
-  } catch (err) {
-    if (err instanceof WasiExit) {
-      exitCode = err.code;
-    } else {
-      throw err;
-    }
-  }
+  const entry = persistent ? instance.exports.__main_void : instance.exports._start;
+  if (typeof entry !== "function") throw new Error("SmokeGlass WASM RPC entry point is missing");
 
-  const stdoutText = decodeChunks(stdoutChunks);
-  const stderrText = decodeChunks(stderrChunks);
-
-  if (exitCode !== 0) {
-    throw new Error(`smokeglass.wasm exited with code ${exitCode}: ${stderrText || stdoutText}`);
-  }
-  if (!stdoutText) {
-    throw new Error(`smokeglass.wasm produced empty output${stderrText ? `: ${stderrText}` : ""}`);
-  }
-
-  const parsed = JSON.parse(stdoutText);
-  if (!parsed.ok) {
-    throw new Error(parsed.error || "smokeglass.wasm RPC returned an error");
-  }
-  return parsed.result;
+  return {
+    get linearMemoryBytes() { return memory.buffer.byteLength; },
+    run(request) {
+      stdinBytes = textEncoder.encode(typeof request === "string" ? request : JSON.stringify(request));
+      stdinOffset = 0;
+      try {
+        let exitCode = 0;
+        try {
+          exitCode = entry() ?? 0;
+        } catch (err) {
+          if (!(err instanceof WasiExit)) throw err;
+          exitCode = err.code;
+        }
+        const stdoutText = decodeChunks(stdoutChunks);
+        const stderrText = decodeChunks(stderrChunks);
+        if (exitCode !== 0) {
+          throw new Error(`smokeglass.wasm exited with code ${exitCode}: ${stderrText || stdoutText}`);
+        }
+        if (!stdoutText) {
+          throw new Error(`smokeglass.wasm produced empty output${stderrText ? `: ${stderrText}` : ""}`);
+        }
+        const parsed = JSON.parse(stdoutText);
+        if (!parsed.ok) throw new Error(parsed.error || "smokeglass.wasm RPC returned an error");
+        return parsed.result;
+      } finally {
+        stdinBytes = null;
+        stdoutChunks.length = 0;
+        stderrChunks.length = 0;
+      }
+    },
+  };
 }
 
 function decodeChunks(chunks) {
@@ -205,21 +210,12 @@ function decodeChunks(chunks) {
   return textDecoder.decode(combined);
 }
 
-const closeObject = textEncoder.encode("}");
-
-function encodeSnapshotRequest(request, opts) {
-  if (!(opts.gateSnapshotBytes instanceof Uint8Array)) {
-    return serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson });
-  }
-  // Stream the cached snapshot directly into the WASI input buffer; no concatenation or recoding.
-  const prefix = `${JSON.stringify(request).slice(0, -1)},"gate_snapshot":`;
-  return [textEncoder.encode(prefix), opts.gateSnapshotBytes, closeObject];
-}
-
-export function encodeGateSnapshot(snapshot) {
-  return textEncoder.encode(JSON.stringify(snapshot));
-}
-
+/**
+ * Serialize `request` and splice pre-serialized JSON values in verbatim (e.g. a cached multi-MB
+ * Airlock gate snapshot) without re-stringifying them on every call.
+ * @param {Record<string, unknown>} request
+ * @param {Record<string, string | null | undefined>} rawJsonFields
+ */
 function serializeRequest(request, rawJsonFields) {
   let json = JSON.stringify(request);
   for (const [key, text] of Object.entries(rawJsonFields)) {
@@ -239,6 +235,14 @@ export class SmokeglassWasm {
     this.module = wasmModule;
   }
 
+  supportsWorkerGate() {
+    return WebAssembly.Module.exports(this.module).some(({ name, kind }) => name === "__main_void" && kind === "function");
+  }
+
+  createWorkerGateRpc() {
+    return createWasmRpc(this.module, true);
+  }
+
   /** @param {Array<{name: string, format?: string, content: string}>} tables */
   parseTables(tables) {
     return runWasmRpcSync(this.module, { op: "parse_tables", tables });
@@ -248,7 +252,7 @@ export class SmokeglassWasm {
    * Profile one or more CSV/TSV tables into a frosted envelope + synthetic rows + self-check.
    */
   profile(tables, opts = {}) {
-    return runWasmRpcSync(this.module, {
+    const request = {
       op: "profile",
       tables,
       k_anonymity_threshold: opts.k ?? 5,
@@ -257,7 +261,9 @@ export class SmokeglassWasm {
       strict: Boolean(opts.strict),
       include_gate_snapshot: Boolean(opts.includeGateSnapshot),
       context_cells: opts.contextCells ?? [],
-    });
+    };
+    if (opts.gateRpc) return opts.gateRpc.run({ ...request, retain_session_gate: true });
+    return runWasmRpcSync(this.module, request);
   }
 
   /**
@@ -266,11 +272,10 @@ export class SmokeglassWasm {
    * to skip re-parsing, re-profiling, and re-indexing `tables` on every call.
    */
   inspectOutbound(tables, payload, opts = {}) {
-    const hasSnapshot = opts.gateSnapshotBytes || opts.gateSnapshotJson;
     const request = {
       op: "inspect_outbound",
-      tables: hasSnapshot ? [] : tables,
-      context_cells: hasSnapshot ? [] : (opts.contextCells ?? []),
+      tables: opts.gateSnapshotJson ? [] : tables,
+      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
       payload,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
@@ -279,32 +284,33 @@ export class SmokeglassWasm {
       purpose: opts.purpose ?? "schema_prompt",
       provider: opts.provider ?? "browser-byok",
     };
-    if (hasSnapshot && Array.isArray(opts.flaggedHeaders)) {
+    if (opts.gateRpc) return opts.gateRpc.run({ ...request, use_session_gate: true });
+    if (opts.gateSnapshotJson && Array.isArray(opts.flaggedHeaders)) {
       request.flagged_headers = opts.flaggedHeaders;
     }
     return runWasmRpcSync(
       this.module,
-      encodeSnapshotRequest(request, opts),
+      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
     );
   }
 
   /**
    * Scrub a raw execution traceback/error using `smokeglass_core::scrub_traceback` + Airlock verify.
-   * Accepts the same cached snapshot options as `inspectOutbound`.
+   * Accepts the same `opts.gateSnapshotJson` session-gate fast path as `inspectOutbound`.
    */
   scrubTraceback(tables, rawStderr, opts = {}) {
-    const hasSnapshot = opts.gateSnapshotBytes || opts.gateSnapshotJson;
     const request = {
       op: "scrub_traceback",
-      tables: hasSnapshot ? [] : tables,
-      context_cells: hasSnapshot ? [] : (opts.contextCells ?? []),
+      tables: opts.gateSnapshotJson ? [] : tables,
+      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
       raw_stderr: rawStderr,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
     };
+    if (opts.gateRpc) return opts.gateRpc.run({ ...request, use_session_gate: true });
     return runWasmRpcSync(
       this.module,
-      encodeSnapshotRequest(request, opts),
+      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
     );
   }
 

@@ -7,6 +7,7 @@
 //!
 //! Zero `unsafe`, zero `.unwrap()`, zero `.expect()`, zero `panic!()`, zero network capabilities.
 
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,9 @@ enum RpcRequest {
         /// inspect later payloads without re-parsing, re-profiling, and re-indexing every table.
         #[serde(default)]
         include_gate_snapshot: bool,
+        /// Keep the gate in this WASM instance instead of returning a snapshot.
+        #[serde(default)]
+        retain_session_gate: bool,
         /// Private local text that is not part of any table (for example original header text
         /// renamed by local sanitization); indexed into the gate, never profiled or sent.
         #[serde(default)]
@@ -69,6 +73,8 @@ enum RpcRequest {
         /// Session gate from `profile` (`include_gate_snapshot`); takes precedence over `tables`.
         #[serde(default)]
         gate_snapshot: Option<AirlockGateSnapshot>,
+        #[serde(default)]
+        use_session_gate: bool,
         /// Flagged headers reported alongside the session gate (computed at profile time).
         #[serde(default)]
         flagged_headers: Option<Vec<String>>,
@@ -93,6 +99,8 @@ enum RpcRequest {
         tables: Vec<TableInput>,
         #[serde(default)]
         gate_snapshot: Option<AirlockGateSnapshot>,
+        #[serde(default)]
+        use_session_gate: bool,
         #[serde(default)]
         context_cells: Vec<String>,
         raw_stderr: String,
@@ -272,7 +280,40 @@ fn resolve_gate(
     Ok((flagged_headers, gate))
 }
 
+#[derive(Default)]
+struct WorkerGate(Option<RetainedAirlock>);
+
+struct RetainedAirlock {
+    k: usize,
+    strict: bool,
+    flagged_headers: Vec<String>,
+    gate: AirlockGate,
+}
+
+impl WorkerGate {
+    fn get(&self, k: usize, strict: bool) -> Result<&RetainedAirlock, &'static str> {
+        let retained = self
+            .0
+            .as_ref()
+            .ok_or("no Airlock gate retained in this WASM instance")?;
+        if (retained.k, retained.strict) != (k, strict) {
+            return Err("retained Airlock gate options do not match request");
+        }
+        Ok(retained)
+    }
+}
+
+thread_local! {
+    // Each WASM instance has its own slot. The normal _start path serves only one request.
+    static WORKER_GATE: RefCell<WorkerGate> = RefCell::new(WorkerGate::default());
+}
+
+#[cfg(test)]
 fn handle_request(raw_json: &str) -> String {
+    handle_session_request(raw_json, &mut WorkerGate::default())
+}
+
+fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> String {
     let req: RpcRequest = match serde_json::from_str(raw_json) {
         Ok(r) => r,
         Err(err) => return err_json(&format!("invalid RPC JSON: {err}")),
@@ -300,8 +341,18 @@ fn handle_request(raw_json: &str) -> String {
             seed,
             strict,
             include_gate_snapshot,
+            retain_session_gate,
             context_cells,
         } => {
+            if retain_session_gate {
+                // A failed replacement must not leave a previously guarded table set active.
+                worker_gate.0 = None;
+                if include_gate_snapshot {
+                    return err_json(
+                        "cannot retain and export an Airlock gate in the same request",
+                    );
+                }
+            }
             let parsed = match parse_raw_tables(&tables) {
                 Ok(p) => p,
                 Err(msg) => return err_json(&msg),
@@ -368,23 +419,33 @@ fn handle_request(raw_json: &str) -> String {
                 EgressVerdict::Block(leaks) => ("block".to_owned(), leaks),
             };
 
-            ok_json(ProfileResponse {
+            let response = ok_json(ProfileResponse {
                 envelope_schema,
                 envelope: envelope_val,
                 envelope_json,
                 profiles,
-                flagged_headers,
+                flagged_headers: flagged_headers.clone(),
                 indexed_token_count: gate.indexed_token_count(),
                 total_non_empty_cells: gate.total_non_empty_cells(),
                 unprotected: gate.is_unprotected(),
                 self_check_verdict,
                 self_check_leaks,
                 gate_snapshot: include_gate_snapshot.then(|| gate.to_snapshot()),
-            })
+            });
+            if retain_session_gate {
+                worker_gate.0 = Some(RetainedAirlock {
+                    k,
+                    strict: strict_mode,
+                    flagged_headers,
+                    gate,
+                });
+            }
+            response
         }
         RpcRequest::InspectOutbound {
             tables,
             gate_snapshot,
+            use_session_gate,
             flagged_headers: session_flagged_headers,
             context_cells,
             payload,
@@ -396,13 +457,22 @@ fn handle_request(raw_json: &str) -> String {
             provider,
         } => {
             let k = k_anonymity_threshold.unwrap_or(5).max(1);
-            let strict_mode = strict.unwrap_or(false);
-            let (computed_flagged, gate) =
-                match resolve_gate(&tables, gate_snapshot, k, strict_mode, &context_cells) {
-                    Ok(g) => g,
-                    Err(msg) => return err_json(&msg),
-                };
-            let flagged_headers = session_flagged_headers.unwrap_or(computed_flagged);
+            let strict = strict.unwrap_or(false);
+            let owned;
+            let (flagged_headers, gate) = if use_session_gate {
+                match worker_gate.get(k, strict) {
+                    Ok(retained) => (retained.flagged_headers.clone(), &retained.gate),
+                    Err(msg) => return err_json(msg),
+                }
+            } else {
+                let (computed_flags, resolved) =
+                    match resolve_gate(&tables, gate_snapshot, k, strict, &context_cells) {
+                        Ok(g) => g,
+                        Err(msg) => return err_json(&msg),
+                    };
+                owned = resolved;
+                (session_flagged_headers.unwrap_or(computed_flags), &owned)
+            };
 
             let verdict_enum = gate.inspect_outbound(&payload);
             let record = EgressLogRecord::from_verdict(
@@ -433,20 +503,29 @@ fn handle_request(raw_json: &str) -> String {
         RpcRequest::ScrubTraceback {
             tables,
             gate_snapshot,
+            use_session_gate,
             context_cells,
             raw_stderr,
             k_anonymity_threshold,
             strict,
         } => {
             let k = k_anonymity_threshold.unwrap_or(5).max(1);
-            let strict_mode = strict.unwrap_or(false);
-            let (_, gate) =
-                match resolve_gate(&tables, gate_snapshot, k, strict_mode, &context_cells) {
-                    Ok(g) => g,
+            let strict = strict.unwrap_or(false);
+            let owned;
+            let gate = if use_session_gate {
+                match worker_gate.get(k, strict) {
+                    Ok(retained) => &retained.gate,
+                    Err(msg) => return err_json(msg),
+                }
+            } else {
+                owned = match resolve_gate(&tables, gate_snapshot, k, strict, &context_cells) {
+                    Ok((_, gate)) => gate,
                     Err(msg) => return err_json(&msg),
                 };
+                &owned
+            };
 
-            let scrubbed = scrub_traceback(&gate, &raw_stderr);
+            let scrubbed = scrub_traceback(gate, &raw_stderr);
             let (verdict, leaks) = match gate.inspect_outbound(&scrubbed) {
                 EgressVerdict::Allow => ("allow".to_owned(), Vec::new()),
                 EgressVerdict::Block(leaks) => ("block".to_owned(), leaks),
@@ -579,7 +658,7 @@ fn base64_encode(input: &[u8]) -> String {
 fn main() {
     let mut input = String::new();
     let response = match io::stdin().read_to_string(&mut input) {
-        Ok(_) => handle_request(&input),
+        Ok(_) => WORKER_GATE.with(|gate| handle_session_request(&input, &mut gate.borrow_mut())),
         Err(err) => err_json(&format!("stdin read failed: {err}")),
     };
     let _ = io::stdout().write_all(response.as_bytes());

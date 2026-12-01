@@ -1,32 +1,25 @@
 /**
  * Session-scoped Airlock for the browser workbench.
  *
- * `smokeglass.wasm` is a stateless WASI command: every RPC runs in a fresh instance with fresh
- * linear memory. Rebuilding the private token index (parse + profile + index every cell) on each
- * keystroke dominated inspection latency, so this session keeps ONE serialized gate snapshot
- * (`AirlockGate::to_snapshot`) per loaded table set and Airlock options, and sends it with each
- * inspection instead of the raw tables. Verdicts are identical to a full rebuild.
- *
- * The snapshot holds raw private tokens: it lives only in this session's memory (normally inside
- * the network-locked airlock worker), with the same sensitivity as the loaded tables. The worker
- * keeps UTF-8 bytes so it can pass the snapshot to WASM without encoding it on every call.
+ * The network-locked worker keeps the built Airlock gate in a dedicated WASM instance, keyed to
+ * the current tables, context cells, and options. The main-thread fallback and older WASM
+ * artifacts use a serialized snapshot with a fresh instance per call. Neither representation
+ * is included in the profile returned to the UI.
  */
-
-import { encodeGateSnapshot } from "./wasm-bridge.mjs";
 
 /** @typedef {{ name: string, format?: string, content: string }} TableInput */
 /** @typedef {{ k?: number, strict?: boolean }} AirlockOptions */
 
 export class AirlockSession {
   /** @param {import("./wasm-bridge.mjs").SmokeglassWasm} wasm */
-  constructor(wasm, { cacheSnapshotBytes = false } = {}) {
+  constructor(wasm, { retainWorkerGate = false } = {}) {
     this.wasm = wasm;
-    this.cacheSnapshotBytes = cacheSnapshotBytes;
+    this.retainWorkerGate = retainWorkerGate && wasm.supportsWorkerGate();
     /** @type {TableInput[]} */
     this.tables = [];
     /** Private local text outside the tables (e.g. original headers renamed by sanitization). */
     this.contextCells = [];
-    /** @type {{ key: string, json?: string, snapshotBytes?: Uint8Array, flaggedHeaders: string[] } | null} */
+    /** @type {{ key: string, json?: string, rpc?: ReturnType<import('./wasm-bridge.mjs').SmokeglassWasm['createWorkerGateRpc']>, flaggedHeaders: string[] } | null} */
     this.gate = null;
     this.gateBuilds = 0;
   }
@@ -75,12 +68,17 @@ export class AirlockSession {
   profile(opts = {}) {
     this.requireTables();
     const norm = AirlockSession.normalizeOptions(opts);
+    const key = AirlockSession.gateKey(norm);
+    this.gate = null;
+    // A fresh instance on a gate rebuild bounds retained memory to the current table set.
+    const rpc = this.retainWorkerGate ? this.wasm.createWorkerGateRpc() : undefined;
     const res = this.wasm.profile(this.tables, {
       ...norm,
-      includeGateSnapshot: true,
+      gateRpc: rpc,
+      includeGateSnapshot: !rpc,
       contextCells: this.contextCells,
     });
-    this.rememberGate(norm, res);
+    this.rememberGate(key, res, rpc);
     return res;
   }
 
@@ -91,17 +89,10 @@ export class AirlockSession {
     const key = AirlockSession.gateKey(norm);
     if (!this.gate || this.gate.key !== key) {
       // Zero synthetic rows: only the gate is needed, not a new envelope.
-      const res = this.wasm.profile(this.tables, {
-        k: norm.k,
-        strict: norm.strict,
-        rows: 0,
-        includeGateSnapshot: true,
-        contextCells: this.contextCells,
-      });
-      this.rememberGate(norm, res);
+      this.profile({ ...norm, rows: 0 });
     }
     if (!this.gate || this.gate.key !== key) {
-      throw new Error("Airlock gate snapshot unavailable; refusing to inspect (fail closed).");
+      throw new Error("Airlock gate unavailable; refusing to inspect (fail closed).");
     }
     return this.gate;
   }
@@ -111,23 +102,34 @@ export class AirlockSession {
    * @param {AirlockOptions & { seq?: number, purpose?: string, provider?: string, timestampUtc?: string }} opts
    */
   inspect(payload, opts = {}) {
-    const gate = this.ensureGate(opts);
-    return this.wasm.inspectOutbound([], String(payload ?? ""), {
+    return this.withGate(opts, (gate) => this.wasm.inspectOutbound([], String(payload ?? ""), {
       ...opts,
+      k: AirlockSession.normalizeOptions(opts).k,
+      gateRpc: gate.rpc,
       gateSnapshotJson: gate.json,
-      gateSnapshotBytes: gate.snapshotBytes,
       flaggedHeaders: gate.flaggedHeaders,
-    });
+    }));
   }
 
   /** @param {string} rawStderr @param {AirlockOptions} opts */
   scrub(rawStderr, opts = {}) {
-    const gate = this.ensureGate(opts);
-    return this.wasm.scrubTraceback([], String(rawStderr ?? ""), {
+    return this.withGate(opts, (gate) => this.wasm.scrubTraceback([], String(rawStderr ?? ""), {
       ...opts,
+      k: AirlockSession.normalizeOptions(opts).k,
+      gateRpc: gate.rpc,
       gateSnapshotJson: gate.json,
-      gateSnapshotBytes: gate.snapshotBytes,
-    });
+    }));
+  }
+
+  withGate(opts, operation) {
+    const gate = this.ensureGate(opts);
+    try {
+      return operation(gate);
+    } catch (err) {
+      // Do not reuse a live instance after a failed call or trap. This call never retries.
+      if (gate.rpc) this.gate = null;
+      throw err;
+    }
   }
 
   renderReport(csv, opts = {}) {
@@ -144,13 +146,11 @@ export class AirlockSession {
     }
   }
 
-  rememberGate(opts, res) {
-    if (res && res.gate_snapshot) {
+  rememberGate(key, res, rpc) {
+    if (rpc || res?.gate_snapshot) {
       this.gate = {
-        key: AirlockSession.gateKey(opts),
-        ...(this.cacheSnapshotBytes
-          ? { snapshotBytes: encodeGateSnapshot(res.gate_snapshot) }
-          : { json: JSON.stringify(res.gate_snapshot) }),
+        key,
+        ...(rpc ? { rpc } : { json: JSON.stringify(res.gate_snapshot) }),
         flaggedHeaders: Array.isArray(res.flagged_headers) ? res.flagged_headers : [],
       };
       this.gateBuilds += 1;
