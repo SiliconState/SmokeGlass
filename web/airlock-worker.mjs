@@ -46,7 +46,7 @@ if (isWorkerContext) {
         if (!(mod instanceof WebAssembly.Module)) {
           throw new Error("airlock worker init requires a compiled WebAssembly.Module");
         }
-        session = new AirlockSession(new SmokeglassWasm(mod));
+        session = new AirlockSession(new SmokeglassWasm(mod), { cacheSnapshotBytes: true });
         self.postMessage({ id, ok: true, result: { lockedApis } });
         return;
       }

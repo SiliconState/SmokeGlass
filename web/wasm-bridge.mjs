@@ -69,11 +69,14 @@ export async function compileSmokeglassModule(wasmUrl = new URL("./wasm/smokegla
  * Each invocation gets a fresh linear memory so zero private data persists across calls.
  *
  * @param {WebAssembly.Module} wasmModule
- * @param {Record<string, unknown> | string} request request object, or pre-serialized JSON text
+ * @param {Record<string, unknown> | string | Uint8Array[]} request request object, JSON text, or UTF-8 parts
  * @returns {any}
  */
 export function runWasmRpcSync(wasmModule, request) {
-  const stdinBytes = textEncoder.encode(typeof request === "string" ? request : JSON.stringify(request));
+  const stdinParts = Array.isArray(request) ? request : [
+    textEncoder.encode(typeof request === "string" ? request : JSON.stringify(request)),
+  ];
+  let stdinPart = 0;
   let stdinOffset = 0;
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -101,14 +104,19 @@ export function runWasmRpcSync(wasmModule, request) {
       for (let i = 0; i < iovsLen; i++) {
         const bufPtr = view.getUint32(iovsPtr + i * 8, true);
         const bufLen = view.getUint32(iovsPtr + i * 8 + 4, true);
-        const remaining = stdinBytes.length - stdinOffset;
-        if (remaining <= 0) {
-          break;
+        let written = 0;
+        while (written < bufLen && stdinPart < stdinParts.length) {
+          const part = stdinParts[stdinPart];
+          const toCopy = Math.min(bufLen - written, part.length - stdinOffset);
+          mem.set(part.subarray(stdinOffset, stdinOffset + toCopy), bufPtr + written);
+          stdinOffset += toCopy;
+          written += toCopy;
+          if (stdinOffset === part.length) {
+            stdinPart += 1;
+            stdinOffset = 0;
+          }
         }
-        const toCopy = Math.min(bufLen, remaining);
-        mem.set(stdinBytes.subarray(stdinOffset, stdinOffset + toCopy), bufPtr);
-        stdinOffset += toCopy;
-        totalRead += toCopy;
+        totalRead += written;
       }
 
       view.setUint32(nreadPtr, totalRead, true);
@@ -197,12 +205,21 @@ function decodeChunks(chunks) {
   return textDecoder.decode(combined);
 }
 
-/**
- * Serialize `request` and splice pre-serialized JSON values in verbatim (e.g. a cached multi-MB
- * Airlock gate snapshot) without re-stringifying them on every call.
- * @param {Record<string, unknown>} request
- * @param {Record<string, string | null | undefined>} rawJsonFields
- */
+const closeObject = textEncoder.encode("}");
+
+function encodeSnapshotRequest(request, opts) {
+  if (!(opts.gateSnapshotBytes instanceof Uint8Array)) {
+    return serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson });
+  }
+  // Stream the cached snapshot directly into the WASI input buffer; no concatenation or recoding.
+  const prefix = `${JSON.stringify(request).slice(0, -1)},"gate_snapshot":`;
+  return [textEncoder.encode(prefix), opts.gateSnapshotBytes, closeObject];
+}
+
+export function encodeGateSnapshot(snapshot) {
+  return textEncoder.encode(JSON.stringify(snapshot));
+}
+
 function serializeRequest(request, rawJsonFields) {
   let json = JSON.stringify(request);
   for (const [key, text] of Object.entries(rawJsonFields)) {
@@ -249,10 +266,11 @@ export class SmokeglassWasm {
    * to skip re-parsing, re-profiling, and re-indexing `tables` on every call.
    */
   inspectOutbound(tables, payload, opts = {}) {
+    const hasSnapshot = opts.gateSnapshotBytes || opts.gateSnapshotJson;
     const request = {
       op: "inspect_outbound",
-      tables: opts.gateSnapshotJson ? [] : tables,
-      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
+      tables: hasSnapshot ? [] : tables,
+      context_cells: hasSnapshot ? [] : (opts.contextCells ?? []),
       payload,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
@@ -261,31 +279,32 @@ export class SmokeglassWasm {
       purpose: opts.purpose ?? "schema_prompt",
       provider: opts.provider ?? "browser-byok",
     };
-    if (opts.gateSnapshotJson && Array.isArray(opts.flaggedHeaders)) {
+    if (hasSnapshot && Array.isArray(opts.flaggedHeaders)) {
       request.flagged_headers = opts.flaggedHeaders;
     }
     return runWasmRpcSync(
       this.module,
-      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
+      encodeSnapshotRequest(request, opts),
     );
   }
 
   /**
    * Scrub a raw execution traceback/error using `smokeglass_core::scrub_traceback` + Airlock verify.
-   * Accepts the same `opts.gateSnapshotJson` session-gate fast path as `inspectOutbound`.
+   * Accepts the same cached snapshot options as `inspectOutbound`.
    */
   scrubTraceback(tables, rawStderr, opts = {}) {
+    const hasSnapshot = opts.gateSnapshotBytes || opts.gateSnapshotJson;
     const request = {
       op: "scrub_traceback",
-      tables: opts.gateSnapshotJson ? [] : tables,
-      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
+      tables: hasSnapshot ? [] : tables,
+      context_cells: hasSnapshot ? [] : (opts.contextCells ?? []),
       raw_stderr: rawStderr,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
     };
     return runWasmRpcSync(
       this.module,
-      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
+      encodeSnapshotRequest(request, opts),
     );
   }
 

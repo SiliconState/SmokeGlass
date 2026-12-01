@@ -8,21 +8,25 @@
  * inspection instead of the raw tables. Verdicts are identical to a full rebuild.
  *
  * The snapshot holds raw private tokens: it lives only in this session's memory (normally inside
- * the network-locked airlock worker), with the same sensitivity as the loaded tables.
+ * the network-locked airlock worker), with the same sensitivity as the loaded tables. The worker
+ * keeps UTF-8 bytes so it can pass the snapshot to WASM without encoding it on every call.
  */
+
+import { encodeGateSnapshot } from "./wasm-bridge.mjs";
 
 /** @typedef {{ name: string, format?: string, content: string }} TableInput */
 /** @typedef {{ k?: number, strict?: boolean }} AirlockOptions */
 
 export class AirlockSession {
   /** @param {import("./wasm-bridge.mjs").SmokeglassWasm} wasm */
-  constructor(wasm) {
+  constructor(wasm, { cacheSnapshotBytes = false } = {}) {
     this.wasm = wasm;
+    this.cacheSnapshotBytes = cacheSnapshotBytes;
     /** @type {TableInput[]} */
     this.tables = [];
     /** Private local text outside the tables (e.g. original headers renamed by sanitization). */
     this.contextCells = [];
-    /** @type {{ key: string, json: string, flaggedHeaders: string[] } | null} */
+    /** @type {{ key: string, json?: string, snapshotBytes?: Uint8Array, flaggedHeaders: string[] } | null} */
     this.gate = null;
     this.gateBuilds = 0;
   }
@@ -111,6 +115,7 @@ export class AirlockSession {
     return this.wasm.inspectOutbound([], String(payload ?? ""), {
       ...opts,
       gateSnapshotJson: gate.json,
+      gateSnapshotBytes: gate.snapshotBytes,
       flaggedHeaders: gate.flaggedHeaders,
     });
   }
@@ -121,6 +126,7 @@ export class AirlockSession {
     return this.wasm.scrubTraceback([], String(rawStderr ?? ""), {
       ...opts,
       gateSnapshotJson: gate.json,
+      gateSnapshotBytes: gate.snapshotBytes,
     });
   }
 
@@ -142,7 +148,9 @@ export class AirlockSession {
     if (res && res.gate_snapshot) {
       this.gate = {
         key: AirlockSession.gateKey(opts),
-        json: JSON.stringify(res.gate_snapshot),
+        ...(this.cacheSnapshotBytes
+          ? { snapshotBytes: encodeGateSnapshot(res.gate_snapshot) }
+          : { json: JSON.stringify(res.gate_snapshot) }),
         flaggedHeaders: Array.isArray(res.flagged_headers) ? res.flagged_headers : [],
       };
       this.gateBuilds += 1;
