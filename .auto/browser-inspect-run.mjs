@@ -22,10 +22,13 @@ const assets = new Map([
 ]);
 for (const mode of stress ? ['prod'] : ['prod', 'probe']) {
   for (const file of ['airlock-client.mjs', 'airlock-session.mjs', 'airlock-worker.mjs', 'worker-lockdown.mjs', 'wasm-bridge.mjs']) {
-    const fromProbe = mode === 'probe' && (compare || ['airlock-worker.mjs', 'wasm-bridge.mjs'].includes(file));
+    const fromProbe = mode === 'probe' && (compare || (!allocation && ['airlock-worker.mjs', 'wasm-bridge.mjs'].includes(file)));
     assets.set(`/${mode}/${file}`, [resolve(fromProbe ? probeWeb : (referenceWeb ?? 'web'), file), 'text/javascript; charset=utf-8']);
   }
   assets.set(`/${mode}/wasm/smokeglass.wasm`, [mode === 'probe' ? probeWasm : resolve(referenceWeb ?? 'web', 'wasm/smokeglass.wasm'), 'application/wasm']);
+}
+if (allocation) {
+  assets.set('/control.wasm', [resolve(probeWeb, 'control.wasm'), 'application/wasm']);
 }
 for (const [url, [path, type]] of assets) {
   let content = await readFile(path);
