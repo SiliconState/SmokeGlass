@@ -12,3 +12,8 @@ dist/
 *.spindle
 egress.ndjson
 !fixtures/*.csv
+
+# Ignore Dext state without ignoring the directory itself: autoresearch's Git
+# pathspec excludes the directory and errors if that explicit path is ignored.
+!/.dext/
+/.dext/*

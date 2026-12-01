@@ -1,0 +1,7 @@
+[measure]
+argv = ["bash", ".auto/measure-inspect.sh"]
+timeout_seconds = 150
+
+[checks]
+argv = ["bash", ".auto/check-inspect.sh"]
+timeout_seconds = 240

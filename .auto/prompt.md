@@ -1,0 +1,11 @@
+# SmokeGlass autoresearch: Airlock steady-state inspection
+
+**Objective:** Reduce CPU time for repeated inspection of already-indexed data. Every outbound prompt and repair passes this gate, and the browser inspects repeatedly while editing. Focus on local scan latency before expanding scope to WASM snapshot reconstruction or the offline SQL engine.
+
+**Primary metric:** `inspect_ms`, median elapsed milliseconds per native release inspection, lower is better. `.auto/inspect.rs` alternates a clean synthetic analytics request with a synthetic blocked request on the same 20,001-row, mixed-column gate. Corpus generation, profiling, indexing, and verdict validation are outside the timer. Each sample includes both scenarios. Native timing is not a browser latency claim. Timing noise can cause false keeps; confirm small apparent wins independently before treating them as real.
+
+**In scope:** `core/src/airlock.rs`, scanner tests, and `web/wasm/smokeglass.wasm` rebuilt from the candidate. `.auto/` is workflow evidence. Freeze the runner and corpus after baseline. No production dependency changes, network calls, real datasets, or edits to transports, Airlock policy, snapshot format, or sandbox. Preserve exact verdicts, encoding priority, order, byte offsets, and matching coverage; correctness outranks latency. Read `CLAUDE.md`, `docs/SPEC.md` and `docs/RISK_REGISTER.md` before every policy-adjacent edit. The check gate includes the full repo acceptance suite and compares the browser artifact with the rebuilt candidate.
+
+**Starting hypotheses:** Base32 and Base64 paths generate complete encodings for every alignment of every eligible token even when the payload cannot contain them. First try a necessary-condition prefilter over payload views that retains existing checks. Follow the data before doing more invasive work. Check whether native core latency is still the next priority after this segment; the browser separately serializes and reconstructs its snapshot per RPC.
+
+**Delegation:** Z.ai's [GLM-5.4 docs](https://docs.z.ai/guides/llm/glm-5.4.md) describe a flagship reasoning model with looped layers and tool use. Used via a read-only Dext child at `max` effort for checklist extraction only; source review, benchmark design, code changes, and keep/discard decisions stay with this session and the runtime.
