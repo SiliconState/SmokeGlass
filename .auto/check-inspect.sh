@@ -4,6 +4,8 @@ set -euo pipefail
 export CARGO_TARGET_DIR="$PWD/target"
 cargo fmt --all -- --check
 rustfmt --edition 2024 --check .auto/inspect.rs
+node --check .auto/browser-inspect-run.mjs
+node --check .auto/browser-inspect-page.mjs
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo check --locked -p smokeglass-core --target wasm32-unknown-unknown

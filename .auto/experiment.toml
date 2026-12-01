@@ -1,5 +1,5 @@
 [measure]
-argv = ["bash", ".auto/measure-inspect.sh"]
+argv = ["bash", ".auto/measure-browser-inspect.sh"]
 timeout_seconds = 150
 
 [checks]
