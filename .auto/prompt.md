@@ -12,4 +12,6 @@
 
 **Result #2:** Kept `5e39946`: 15.2328 ms/inspection, 27.9% below baseline. Full checks passed, including direct equivalence against the existing Base64 encoder. Next hypothesis (#3): applying the same necessary-condition probe to Base32 will avoid five full encodes for most tokens and decrease the median again; verify against the full Base32 encoder at all five offsets.
 
+**Result #3:** Kept `c880f60`: 7.9566 ms/inspection, 62.3% below baseline. Required checks and the Base32 prefix equivalence test passed. Next hypothesis (#4): skip building the uppercase percent view and encoding each token when the payload has no literal `%`. Both existing percent branches require at least one `%`; retain the full path when one occurs, including with lowercase hex digits.
+
 **Delegation:** Z.ai's [GLM-5.4 docs](https://docs.z.ai/guides/llm/glm-5.4.md) describe a flagship reasoning model with looped layers and tool use. Used via a read-only Dext child at `max` effort for checklist extraction only; source review, benchmark design, code changes, and keep/discard decisions stay with this session and the runtime.

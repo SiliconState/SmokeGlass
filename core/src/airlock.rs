@@ -1426,8 +1426,8 @@ struct PayloadViews<'a> {
     raw: &'a str,
     lower: String,
     f_lower: GramFilter,
-    upper: String,
-    f_upper: GramFilter,
+    // Both percent searches require a literal `%`; only build this view when one is present.
+    percent_upper: Option<(String, GramFilter)>,
     folded: String,
     f_folded: GramFilter,
     despaced_folded: String,
@@ -1449,7 +1449,11 @@ struct PayloadViews<'a> {
 impl<'a> PayloadViews<'a> {
     fn new(payload: &'a str) -> Self {
         let lower = payload.to_ascii_lowercase();
-        let upper = payload.to_ascii_uppercase();
+        let percent_upper = payload.contains('%').then(|| {
+            let upper = payload.to_ascii_uppercase();
+            let filter = GramFilter::new(&upper);
+            (upper, filter)
+        });
         let folded = fold_unicode_canonical(payload);
         let despaced_folded = collapse_spaced_letters(&folded);
 
@@ -1509,8 +1513,7 @@ impl<'a> PayloadViews<'a> {
             raw: payload,
             f_lower: GramFilter::new(&lower),
             lower,
-            f_upper: GramFilter::new(&upper),
-            upper,
+            percent_upper,
             f_folded: GramFilter::new(&folded),
             folded,
             f_despaced: GramFilter::new(&despaced_folded),
@@ -1636,15 +1639,17 @@ fn check_token(
             return Some((MatchEncoding::HexSpaced, pos));
         }
 
-        percent_encode_all_into(raw_bytes, needle);
-        if let Some(pos) = gated_find(&views.upper, &views.f_upper, needle) {
-            return Some((MatchEncoding::PercentEncoded, pos));
-        }
+        if let Some((upper, filter)) = &views.percent_upper {
+            percent_encode_all_into(raw_bytes, needle);
+            if let Some(pos) = gated_find(upper, filter, needle) {
+                return Some((MatchEncoding::PercentEncoded, pos));
+            }
 
-        if percent_encode_rfc3986_into(raw_bytes, needle)
-            && let Some(pos) = gated_find(&views.upper, &views.f_upper, needle)
-        {
-            return Some((MatchEncoding::PercentEncodedRfc3986, pos));
+            if percent_encode_rfc3986_into(raw_bytes, needle)
+                && let Some(pos) = gated_find(upper, filter, needle)
+            {
+                return Some((MatchEncoding::PercentEncodedRfc3986, pos));
+            }
         }
     }
 
@@ -3076,6 +3081,33 @@ Carol Zhang,07030,7712,555-44-3322,(555) 881-0011,1991-07-04,987654.25,carol.che
 
     fn is_block(gate: &AirlockGate, payload: &str) -> bool {
         matches!(gate.inspect_outbound(payload), EgressVerdict::Block(_))
+    }
+
+    #[test]
+    fn optional_percent_view_preserves_match_kind_and_byte_offset() -> Result<(), String> {
+        let raw = parse_csv("memo\nQuartz+Crème\n").map_err(|err| err.to_string())?;
+        let profile = profile_table("synthetic.csv", &raw, &ProfileConfig::default());
+        let gate = AirlockGate::from_table(&raw, &profile, &AirlockConfig::default());
+        let prefix = "測試: ";
+        for (form, kind) in [
+            (
+                "%51%75%61%72%74%7a%2b%43%72%c3%a8%6d%65",
+                MatchEncoding::PercentEncoded,
+            ),
+            ("Quartz%2bCr%c3%a8me", MatchEncoding::PercentEncodedRfc3986),
+        ] {
+            let payload = format!("{prefix}{form}");
+            let EgressVerdict::Block(matches) = gate.inspect_outbound(&payload) else {
+                return Err("synthetic percent-encoded value was not blocked".to_string());
+            };
+            assert_eq!(matches[0].encoding, kind);
+            assert_eq!(matches[0].byte_offset, prefix.len());
+        }
+        assert_eq!(
+            gate.inspect_outbound("summary of widget counts"),
+            EgressVerdict::Allow
+        );
+        Ok(())
     }
 
     #[test]
