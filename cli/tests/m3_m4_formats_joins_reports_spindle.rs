@@ -6,6 +6,7 @@
 //! - Open `.spindle` ZIP bundle export (`--export-spindle` & `export-spindle`, verified by
 //!   standard-library Python `zipfile` + SHA-256 inventory validation + zero raw inputs)
 
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -505,7 +506,11 @@ with zipfile.ZipFile(path, "r") as zf:
 
     manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
     assert manifest["schema"] == "spindle-bundle-v1"
-    assert manifest["includes_raw_private_inputs"] is False
+    # outputs/joined_revenue.csv contains the count-1 SpecialOps / 555444.5 row, so
+    # DEF-11 truthfully marks outputs_contain_private_cells and includes_raw_private_inputs.
+    assert manifest["outputs_contain_private_cells"] is True
+    assert manifest["includes_raw_private_inputs"] is True
+    assert manifest["privacy_boundary"] == "local_only_outputs_contain_private_cells"
     for entry in manifest["files"]:
         raw = zf.read(entry["path"])
         assert len(raw) == entry["bytes"]
@@ -575,6 +580,50 @@ print("SPINDLE_ZIP_VERIFIED_OK")
         String::from_utf8_lossy(&exp_out.stderr)
     );
     assert!(standalone_spindle.exists());
+    // DEF-11: without `--private`, outputs cannot be verified, so the manifest must not claim
+    // they are free of private cells.
+    let unverified =
+        String::from_utf8_lossy(&fs::read(&standalone_spindle).map_err(|e| e.to_string())?)
+            .into_owned();
+    assert!(unverified.contains("\"outputs_contain_private_cells\": true"));
+
+    // With `--private`, outputs are scanned: an aggregate-only file is clean, raw rows are not.
+    let aggregate_csv = tmp.path().join("aggregate_only.csv");
+    fs::write(&aggregate_csv, "dept_count,order_count\n2,6\n").map_err(|e| e.to_string())?;
+    for (output, expect_private) in [(&aggregate_csv, false), (&orders_csv, true)] {
+        let verified_spindle = tmp.path().join("verified.spindle");
+        let verified = Command::new(bin)
+            .args([
+                "export-spindle",
+                "--out",
+                verified_spindle.to_str().ok_or("utf8")?,
+                "--envelope",
+                env_file.to_str().ok_or("utf8")?,
+                "--script",
+                script_file.to_str().ok_or("utf8")?,
+                "--output",
+                output.to_str().ok_or("utf8")?,
+                "--private",
+                orders_csv.to_str().ok_or("utf8")?,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            verified.status.success(),
+            "export-spindle --private failed: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        let manifest_text =
+            String::from_utf8_lossy(&fs::read(&verified_spindle).map_err(|e| e.to_string())?)
+                .into_owned();
+        assert!(
+            manifest_text.contains(&format!(
+                "\"outputs_contain_private_cells\": {expect_private}"
+            )),
+            "unexpected private flag for {}",
+            output.display()
+        );
+    }
 
     // Negative control: `smokeglass export-spindle` MUST refuse raw private CSV passed to `--envelope`!
     let bad_spindle = tmp.path().join("should_not_exist.spindle");

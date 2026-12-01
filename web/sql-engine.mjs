@@ -17,7 +17,7 @@
  * Supported expressions:
  *   - Column refs (`col`, `alias.col`), `*`, `alias.*`
  *   - Literals (numbers, `'strings'`, `NULL`, `TRUE`, `FALSE`)
- *   - Operators (`+`, `-`, `*`, `/`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`,
+ *   - Operators (`+`, `-`, `*`, `/`, `||`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`,
  *                `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] LIKE`)
  *   - Aggregates (`COUNT(*)`, `COUNT([DISTINCT] x)`, `SUM(x)`, `AVG(x)`, `MIN(x)`, `MAX(x)`)
  *   - Scalar functions (`ROUND(x, d)`, `ABS(x)`, `COALESCE(a, b, ...)`, `UPPER(s)`,
@@ -33,9 +33,16 @@ const AGG_FUNCS = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
  * @returns {string}
  */
 export function deriveSqlTableName(name, idx = 0) {
-  const stem = name.split("::").pop().split(/[\\/]/).pop() || name;
-  const noExt = stem.split(".")[0] || stem;
-  const cleaned = noExt
+  let base;
+  const sepIdx = name.lastIndexOf("::");
+  if (sepIdx >= 0) {
+    base = name.slice(sepIdx + 2);
+  } else {
+    const filename = name.split(/[\\/]/).pop() || name;
+    const dotIdx = filename.lastIndexOf(".");
+    base = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  }
+  const cleaned = base
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
@@ -121,8 +128,45 @@ export function executeSqlQuery(sqlText, tables) {
   }
 
   const parser = new SqlParser(tokens);
-  const ast = parser.parseSelect();
+  const query = parser.parseQuery();
 
+  const ctx = { tableMap: buildBaseTableMap(tables), depth: 0 };
+
+  // Common table expressions: each CTE is materialized once, in order, and may reference the
+  // base tables and every CTE declared before it. CTE names shadow base tables.
+  const cteNames = new Set();
+  for (const cte of query.ctes) {
+    const key = cte.name.toLowerCase();
+    if (cteNames.has(key)) {
+      throw new Error(`SQL Error: duplicate CTE name "${cte.name}".`);
+    }
+    cteNames.add(key);
+    const res = executeSelectAst(cte.query, { ...ctx, depth: ctx.depth + 1 });
+    let headers = res.headers;
+    if (cte.columns) {
+      if (cte.columns.length !== headers.length) {
+        throw new Error(
+          `SQL Error: CTE "${cte.name}" declares ${cte.columns.length} column(s) but its SELECT returns ${headers.length}.`,
+        );
+      }
+      headers = cte.columns;
+    }
+    ctx.tableMap.set(key, {
+      sqlName: cte.name,
+      originalName: cte.name,
+      headers: deduplicateHeaders(headers),
+      rows: res.values,
+    });
+  }
+
+  const result = executeSelectAst(query.body, ctx);
+  const rows = result.values.map((r) => r.map(formatOutputValue));
+  return { headers: result.headers, rows, rowCount: rows.length };
+}
+
+const MAX_SUBQUERY_DEPTH = 8;
+
+function buildBaseTableMap(tables) {
   const tableMap = new Map();
   const usedNames = new Set();
   tables.forEach((tbl, idx) => {
@@ -133,17 +177,95 @@ export function executeSqlQuery(sqlText, tables) {
       sqlName = `${base}_${suffix++}`;
     }
     usedNames.add(sqlName.toLowerCase());
+    const dedupedHeaders = deduplicateHeaders(tbl.headers);
     const entry = {
       sqlName,
       originalName: tbl.name,
-      headers: tbl.headers,
+      headers: dedupedHeaders,
       rows: tbl.rows.map((r) =>
-        tbl.headers.map((_, ci) => coerceCellValue(r[ci] ?? "")),
+        dedupedHeaders.map((_, ci) => coerceCellValue(r[ci] ?? "")),
       ),
     };
     tableMap.set(sqlName.toLowerCase(), entry);
     tableMap.set(tbl.name.toLowerCase(), entry);
   });
+  return tableMap;
+}
+
+/**
+ * Replace uncorrelated expression subqueries with their values, evaluating each exactly once:
+ * scalar `(SELECT ...)` becomes a literal (first column of the first row, or NULL), and
+ * `x IN (SELECT ...)` becomes an `IN` list of the subquery's first-column values.
+ */
+function materializeSubqueries(expr, ctx) {
+  if (!expr || typeof expr !== "object") return expr;
+  const mat = (e) => materializeSubqueries(e, ctx);
+  const runSubquery = (query) => {
+    const sub = executeSelectAst(query, { ...ctx, depth: ctx.depth + 1 });
+    if (sub.headers.length !== 1) {
+      throw new Error(
+        `SQL Error: subquery used as a value must return exactly 1 column (got ${sub.headers.length}).`,
+      );
+    }
+    return sub.values.map((row) => row[0]);
+  };
+  switch (expr.type) {
+    case "subquery": {
+      const vals = runSubquery(expr.query);
+      return { type: "literal", value: vals.length > 0 ? vals[0] : null };
+    }
+    case "in":
+      if (expr.subquery) {
+        const vals = runSubquery(expr.subquery);
+        return {
+          type: "in",
+          expr: mat(expr.expr),
+          list: vals.map((value) => ({ type: "literal", value })),
+          not: expr.not,
+        };
+      }
+      return { ...expr, expr: mat(expr.expr), list: expr.list.map(mat) };
+    case "unary":
+      return { ...expr, arg: mat(expr.arg) };
+    case "binary":
+      return { ...expr, left: mat(expr.left), right: mat(expr.right) };
+    case "isnull":
+      return { ...expr, expr: mat(expr.expr) };
+    case "between":
+      return { ...expr, expr: mat(expr.expr), low: mat(expr.low), high: mat(expr.high) };
+    case "case":
+      return {
+        ...expr,
+        operand: mat(expr.operand),
+        whens: expr.whens.map((w) => ({ cond: mat(w.cond), result: mat(w.result) })),
+        elseExpr: mat(expr.elseExpr),
+      };
+    case "call":
+      return { ...expr, args: expr.args.map(mat) };
+    default:
+      return expr;
+  }
+}
+
+/**
+ * Execute one parsed SELECT (top-level body, CTE body, or derived table) against `ctx.tableMap`.
+ * Returns raw (unformatted) cell values so nested results keep their numeric/text typing.
+ */
+function executeSelectAst(rawAst, ctx) {
+  if (ctx.depth > MAX_SUBQUERY_DEPTH) {
+    throw new Error(`SQL Error: subqueries/CTEs nested more than ${MAX_SUBQUERY_DEPTH} levels deep.`);
+  }
+  const tableMap = ctx.tableMap;
+  const mat = (e) => materializeSubqueries(e, ctx);
+  const ast = {
+    ...rawAst,
+    select: rawAst.select.map((item) => ({ ...item, expr: mat(item.expr) })),
+    joins: rawAst.joins.map((j) => ({ ...j, on: mat(j.on) })),
+    where: mat(rawAst.where),
+    groupBy: rawAst.groupBy.map(mat),
+    having: mat(rawAst.having),
+    orderBy: rawAst.orderBy.map((o) => ({ ...o, expr: mat(o.expr) })),
+  };
 
   const resolveTable = (name) => {
     const found = tableMap.get(name.toLowerCase());
@@ -155,17 +277,34 @@ export function executeSqlQuery(sqlText, tables) {
     }
     return found;
   };
+  const resolveRef = (ref) => {
+    if (ref.subquery) {
+      const sub = executeSelectAst(ref.subquery, { ...ctx, depth: ctx.depth + 1 });
+      return {
+        sqlName: ref.alias,
+        originalName: ref.alias,
+        headers: deduplicateHeaders(sub.headers),
+        rows: sub.values,
+      };
+    }
+    return resolveTable(ref.table);
+  };
 
-  // 1. Build initial FROM relation.
-  const baseTable = resolveTable(ast.from.table);
-  const baseAlias = (ast.from.alias || ast.from.table).toLowerCase();
-  const sources = [{ alias: baseAlias, table: baseTable }];
-
-  let joinedRows = baseTable.rows.map((r) => ({ [baseAlias]: rowToRecord(baseTable.headers, r) }));
+  // 1. Build initial FROM relation (or single dummy row for FROM-less SELECT like `SELECT 1`).
+  const sources = [];
+  let joinedRows;
+  if (ast.from) {
+    const baseTable = resolveRef(ast.from);
+    const baseAlias = (ast.from.alias || ast.from.table).toLowerCase();
+    sources.push({ alias: baseAlias, table: baseTable });
+    joinedRows = baseTable.rows.map((r) => ({ [baseAlias]: rowToRecord(baseTable.headers, r) }));
+  } else {
+    joinedRows = [{}];
+  }
 
   // 2. Apply JOINs sequentially.
   for (const join of ast.joins) {
-    const rightTable = resolveTable(join.table);
+    const rightTable = resolveRef(join);
     const rightAlias = (join.alias || join.table).toLowerCase();
     sources.push({ alias: rightAlias, table: rightTable });
 
@@ -259,21 +398,25 @@ export function executeSqlQuery(sqlText, tables) {
     projectedRecords = [];
     for (const groupRows of groups.values()) {
       const sampleRow = groupRows[0] || buildNullJoinedRow(sources);
-      if (ast.having && !isTruthy(evalAggExpr(ast.having, groupRows, sampleRow, sources))) {
-        continue;
-      }
       const values = selectItems.map((item) =>
         evalAggExpr(item.expr, groupRows, sampleRow, sources),
       );
       const aliasMap = buildAliasMap(selectItems, values);
+      if (ast.having && !isTruthy(evalAggExpr(ast.having, groupRows, sampleRow, sources, aliasMap))) {
+        continue;
+      }
       projectedRecords.push({ values, aliasMap, sampleRow, groupRows });
     }
   } else {
-    projectedRecords = joinedRows.map((row) => {
+    projectedRecords = [];
+    for (const row of joinedRows) {
       const values = selectItems.map((item) => evalExpr(item.expr, row, sources));
       const aliasMap = buildAliasMap(selectItems, values);
-      return { values, aliasMap, sampleRow: row, groupRows: [row] };
-    });
+      if (ast.having && !isTruthy(evalExpr(ast.having, row, sources, aliasMap))) {
+        continue;
+      }
+      projectedRecords.push({ values, aliasMap, sampleRow: row, groupRows: [row] });
+    }
   }
 
   // 6. DISTINCT.
@@ -312,8 +455,22 @@ export function executeSqlQuery(sqlText, tables) {
   }
 
   const headers = selectItems.map((item) => item.header);
-  const rows = projectedRecords.map((rec) => rec.values.map(formatOutputValue));
-  return { headers, rows, rowCount: rows.length };
+  return { headers, values: projectedRecords.map((rec) => rec.values) };
+}
+
+
+function deduplicateHeaders(rawHeaders) {
+  const seen = new Set();
+  return rawHeaders.map((raw, idx) => {
+    const base = String(raw ?? "").trim() || `col_${idx}`;
+    let candidate = base;
+    let suffix = 2;
+    while (seen.has(candidate.toLowerCase())) {
+      candidate = `${base}_${suffix++}`;
+    }
+    seen.add(candidate.toLowerCase());
+    return candidate;
+  });
 }
 
 function coerceCellValue(raw) {
@@ -452,6 +609,9 @@ function expandSelectItems(selectList, sources) {
   const out = [];
   for (const item of selectList) {
     if (item.expr.type === "star") {
+      if (sources.length === 0) {
+        throw new Error("SQL Error: SELECT * requires a FROM clause.");
+      }
       const targetSources = item.expr.table
         ? sources.filter((s) => s.alias === item.expr.table.toLowerCase())
         : sources;
@@ -548,7 +708,13 @@ function evalOrderExpr(expr, rec, sources, hasAggregate) {
     : evalExpr(expr, rec.sampleRow, sources);
 }
 
-function evalAggExpr(expr, groupRows, sampleRow, sources) {
+function evalAggExpr(expr, groupRows, sampleRow, sources, aliasMap = null) {
+  if (expr.type === "col" && !expr.table && aliasMap) {
+    const key = expr.name.toLowerCase();
+    if (key in aliasMap) {
+      return aliasMap[key];
+    }
+  }
   if (expr.type === "call" && AGG_FUNCS.has(expr.name)) {
     if (expr.args.length !== 1) {
       throw new Error(`SQL Error: ${expr.name}() requires exactly 1 argument.`);
@@ -600,131 +766,137 @@ function evalAggExpr(expr, groupRows, sampleRow, sources) {
     case "binary": {
       if (expr.op === "AND") {
         return (
-          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources)) &&
-          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources))
+          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources, aliasMap)) &&
+          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources, aliasMap))
         );
       }
       if (expr.op === "OR") {
         return (
-          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources)) ||
-          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources))
+          isTruthy(evalAggExpr(expr.left, groupRows, sampleRow, sources, aliasMap)) ||
+          isTruthy(evalAggExpr(expr.right, groupRows, sampleRow, sources, aliasMap))
         );
       }
-      const l = evalAggExpr(expr.left, groupRows, sampleRow, sources);
-      const r = evalAggExpr(expr.right, groupRows, sampleRow, sources);
+      const l = evalAggExpr(expr.left, groupRows, sampleRow, sources, aliasMap);
+      const r = evalAggExpr(expr.right, groupRows, sampleRow, sources, aliasMap);
       return evalBinaryOp(expr.op, l, r);
     }
     case "unary": {
-      const v = evalAggExpr(expr.arg, groupRows, sampleRow, sources);
+      const v = evalAggExpr(expr.arg, groupRows, sampleRow, sources, aliasMap);
       return evalUnaryOp(expr.op, v);
     }
     case "call": {
-      const args = expr.args.map((a) => evalAggExpr(a, groupRows, sampleRow, sources));
+      const args = expr.args.map((a) => evalAggExpr(a, groupRows, sampleRow, sources, aliasMap));
       return evalScalarFunc(expr.name, args);
     }
     case "isnull": {
-      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources, aliasMap);
       return expr.not ? v !== null && v !== undefined : v === null || v === undefined;
     }
     case "in": {
-      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources, aliasMap);
       if (v === null || v === undefined) return false;
-      const list = expr.list.map((x) => evalAggExpr(x, groupRows, sampleRow, sources));
+      const list = expr.list.map((x) => evalAggExpr(x, groupRows, sampleRow, sources, aliasMap));
       const matched = list.some((item) => compareValues(v, item) === 0);
       return expr.not ? !matched : matched;
     }
     case "between": {
-      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources);
-      const lo = evalAggExpr(expr.low, groupRows, sampleRow, sources);
-      const hi = evalAggExpr(expr.high, groupRows, sampleRow, sources);
+      const v = evalAggExpr(expr.expr, groupRows, sampleRow, sources, aliasMap);
+      const lo = evalAggExpr(expr.low, groupRows, sampleRow, sources, aliasMap);
+      const hi = evalAggExpr(expr.high, groupRows, sampleRow, sources, aliasMap);
       if (v === null || lo === null || hi === null) return false;
       const inside = compareValues(v, lo) >= 0 && compareValues(v, hi) <= 0;
       return expr.not ? !inside : inside;
     }
     case "case": {
       if (expr.operand) {
-        const opVal = evalAggExpr(expr.operand, groupRows, sampleRow, sources);
+        const opVal = evalAggExpr(expr.operand, groupRows, sampleRow, sources, aliasMap);
         for (const w of expr.whens) {
-          const wVal = evalAggExpr(w.cond, groupRows, sampleRow, sources);
+          const wVal = evalAggExpr(w.cond, groupRows, sampleRow, sources, aliasMap);
           if (opVal !== null && wVal !== null && compareValues(opVal, wVal) === 0) {
-            return evalAggExpr(w.result, groupRows, sampleRow, sources);
+            return evalAggExpr(w.result, groupRows, sampleRow, sources, aliasMap);
           }
         }
       } else {
         for (const w of expr.whens) {
-          if (isTruthy(evalAggExpr(w.cond, groupRows, sampleRow, sources))) {
-            return evalAggExpr(w.result, groupRows, sampleRow, sources);
+          if (isTruthy(evalAggExpr(w.cond, groupRows, sampleRow, sources, aliasMap))) {
+            return evalAggExpr(w.result, groupRows, sampleRow, sources, aliasMap);
           }
         }
       }
-      return expr.elseExpr ? evalAggExpr(expr.elseExpr, groupRows, sampleRow, sources) : null;
+      return expr.elseExpr ? evalAggExpr(expr.elseExpr, groupRows, sampleRow, sources, aliasMap) : null;
     }
     default:
-      return evalExpr(expr, sampleRow, sources);
+      return evalExpr(expr, sampleRow, sources, aliasMap);
   }
 }
 
-function evalExpr(expr, row, sources) {
+function evalExpr(expr, row, sources, aliasMap = null) {
   switch (expr.type) {
     case "literal":
       return expr.value;
     case "col":
+      if (!expr.table && aliasMap) {
+        const key = expr.name.toLowerCase();
+        if (key in aliasMap) {
+          return aliasMap[key];
+        }
+      }
       return resolveColumn(expr.table, expr.name, row, sources);
     case "unary":
-      return evalUnaryOp(expr.op, evalExpr(expr.arg, row, sources));
+      return evalUnaryOp(expr.op, evalExpr(expr.arg, row, sources, aliasMap));
     case "binary": {
       if (expr.op === "AND") {
-        return isTruthy(evalExpr(expr.left, row, sources)) &&
-          isTruthy(evalExpr(expr.right, row, sources));
+        return isTruthy(evalExpr(expr.left, row, sources, aliasMap)) &&
+          isTruthy(evalExpr(expr.right, row, sources, aliasMap));
       }
       if (expr.op === "OR") {
-        return isTruthy(evalExpr(expr.left, row, sources)) ||
-          isTruthy(evalExpr(expr.right, row, sources));
+        return isTruthy(evalExpr(expr.left, row, sources, aliasMap)) ||
+          isTruthy(evalExpr(expr.right, row, sources, aliasMap));
       }
-      const l = evalExpr(expr.left, row, sources);
-      const r = evalExpr(expr.right, row, sources);
+      const l = evalExpr(expr.left, row, sources, aliasMap);
+      const r = evalExpr(expr.right, row, sources, aliasMap);
       return evalBinaryOp(expr.op, l, r);
     }
     case "isnull": {
-      const v = evalExpr(expr.expr, row, sources);
+      const v = evalExpr(expr.expr, row, sources, aliasMap);
       return expr.not ? v !== null && v !== undefined : v === null || v === undefined;
     }
     case "in": {
-      const v = evalExpr(expr.expr, row, sources);
+      const v = evalExpr(expr.expr, row, sources, aliasMap);
       if (v === null || v === undefined) return false;
       const matched = expr.list.some(
-        (item) => compareValues(v, evalExpr(item, row, sources)) === 0,
+        (item) => compareValues(v, evalExpr(item, row, sources, aliasMap)) === 0,
       );
       return expr.not ? !matched : matched;
     }
     case "between": {
-      const v = evalExpr(expr.expr, row, sources);
-      const lo = evalExpr(expr.low, row, sources);
-      const hi = evalExpr(expr.high, row, sources);
+      const v = evalExpr(expr.expr, row, sources, aliasMap);
+      const lo = evalExpr(expr.low, row, sources, aliasMap);
+      const hi = evalExpr(expr.high, row, sources, aliasMap);
       if (v === null || lo === null || hi === null) return false;
       const inside = compareValues(v, lo) >= 0 && compareValues(v, hi) <= 0;
       return expr.not ? !inside : inside;
     }
     case "case": {
       if (expr.operand) {
-        const opVal = evalExpr(expr.operand, row, sources);
+        const opVal = evalExpr(expr.operand, row, sources, aliasMap);
         for (const w of expr.whens) {
-          const wVal = evalExpr(w.cond, row, sources);
+          const wVal = evalExpr(w.cond, row, sources, aliasMap);
           if (opVal !== null && wVal !== null && compareValues(opVal, wVal) === 0) {
-            return evalExpr(w.result, row, sources);
+            return evalExpr(w.result, row, sources, aliasMap);
           }
         }
       } else {
         for (const w of expr.whens) {
-          if (isTruthy(evalExpr(w.cond, row, sources))) {
-            return evalExpr(w.result, row, sources);
+          if (isTruthy(evalExpr(w.cond, row, sources, aliasMap))) {
+            return evalExpr(w.result, row, sources, aliasMap);
           }
         }
       }
-      return expr.elseExpr ? evalExpr(expr.elseExpr, row, sources) : null;
+      return expr.elseExpr ? evalExpr(expr.elseExpr, row, sources, aliasMap) : null;
     }
     case "call": {
-      const args = expr.args.map((a) => evalExpr(a, row, sources));
+      const args = expr.args.map((a) => evalExpr(a, row, sources, aliasMap));
       return evalScalarFunc(expr.name, args);
     }
     default:
@@ -763,18 +935,53 @@ function evalUnaryOp(op, v) {
   throw new Error(`SQL Error: unknown unary operator "${op}".`);
 }
 
+function sqlLikeMatch(str, pattern) {
+  // Deterministic non-backtracking two-pointer LIKE matcher (DEF-10): collapses consecutive `%`
+  // wildcards and runs in O(N * M) worst-case time even on pathological patterns like `%%%%%%%%%z`.
+  const s = String(str).toLowerCase();
+  const rawPat = String(pattern).toLowerCase();
+  let p = "";
+  for (let k = 0; k < rawPat.length; k++) {
+    if (rawPat[k] === "%" && p.endsWith("%")) continue;
+    p += rawPat[k];
+  }
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (si < s.length) {
+    // The `%` wildcard must be recognized BEFORE literal comparison, otherwise a literal `%`
+    // inside the data (`'%xyz' LIKE '%z'`) is consumed as an exact character match.
+    if (pi < p.length && p[pi] === "%") {
+      starIdx = pi;
+      matchIdx = si;
+      pi++;
+    } else if (pi < p.length && (p[pi] === "_" || p[pi] === s[si])) {
+      si++;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "%") {
+    pi++;
+  }
+  return pi === p.length;
+}
+
 function evalBinaryOp(op, l, r) {
   if (op === "LIKE" || op === "NOT LIKE") {
     if (l === null || r === null) return false;
-    const regexStr =
-      "^" +
-      String(r)
-        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-        .replace(/%/g, ".*")
-        .replace(/_/g, ".") +
-      "$";
-    const ok = new RegExp(regexStr, "is").test(String(l));
+    const ok = sqlLikeMatch(l, r);
     return op === "LIKE" ? ok : !ok;
+  }
+  if (op === "||") {
+    if (l === null || r === null) return null;
+    return String(l) + String(r);
   }
   if (op === "+" || op === "-" || op === "*" || op === "/") {
     if (l === null || r === null) return null;
@@ -853,15 +1060,73 @@ function toNumber(v) {
 }
 
 function isTruthy(v) {
-  return Boolean(v) && v !== 0 && v !== "";
+  if (v === null || v === undefined || v === false || v === 0 || v === "") return false;
+  if (typeof v === "string") {
+    const low = v.trim().toLowerCase();
+    if (low === "false" || low === "0") return false;
+  }
+  return true;
+}
+
+function parseNumericString(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  // Never coerce 16+ digit integer IDs to float (IEEE 754 precision loss above 15 digits).
+  if (/^[+-]?\d{16,}$/.test(trimmed)) {
+    return null;
+  }
+  if (!trimmed || !/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isLeadingZeroCode(v) {
+  return typeof v === "string" && /^[+-]?0\d/.test(v.trim());
+}
+
+function coerceBooleanComparable(v) {
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "number") {
+    if (v === 1) return 1;
+    if (v === 0) return 0;
+    return null;
+  }
+  if (typeof v === "string") {
+    const low = v.trim().toLowerCase();
+    if (low === "true" || low === "1" || low === "yes") return 1;
+    if (low === "false" || low === "0" || low === "no") return 0;
+  }
+  return null;
 }
 
 function compareValues(a, b) {
   if (a === b) return 0;
   if (a === null || a === undefined) return -1;
   if (b === null || b === undefined) return 1;
-  if (typeof a === "number" && typeof b === "number") {
-    return a < b ? -1 : a > b ? 1 : 0;
+  // DEF-09: Boolean affinity (`flag = TRUE` matches 1 / 'true' / 'yes'; `flag = FALSE` matches 0 / 'false' / 'no').
+  if (typeof a === "boolean" || typeof b === "boolean") {
+    const ba = coerceBooleanComparable(a);
+    const bb = coerceBooleanComparable(b);
+    if (ba !== null && bb !== null) {
+      return ba < bb ? -1 : ba > bb ? 1 : 0;
+    }
+  }
+  // DEF-07: Numeric affinity when at least one operand is numeric (`revenue < '9999'`, `revenue = '22500.00'`).
+  // Leading-zero codes (`'02138'` ZIPs, padded IDs) keep text affinity, exactly like the profiler
+  // and SQLite TEXT columns, so `zip = 2138` never matches `'02138'`.
+  if (
+    (typeof a === "number" || typeof b === "number") &&
+    !isLeadingZeroCode(a) &&
+    !isLeadingZeroCode(b)
+  ) {
+    const na = parseNumericString(a);
+    const nb = parseNumericString(b);
+    if (na !== null && nb !== null) {
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
   }
   const sa = String(a);
   const sb = String(b);
@@ -883,7 +1148,7 @@ const KEYWORDS = new Set([
   "SELECT", "DISTINCT", "FROM", "AS", "JOIN", "INNER", "LEFT", "OUTER", "ON",
   "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC", "LIMIT", "OFFSET",
   "AND", "OR", "NOT", "IS", "NULL", "IN", "LIKE", "BETWEEN", "CASE", "WHEN",
-  "THEN", "ELSE", "END", "TRUE", "FALSE",
+  "THEN", "ELSE", "END", "TRUE", "FALSE", "WITH", "RECURSIVE",
 ]);
 
 function tokenizeSql(src) {
@@ -1002,7 +1267,7 @@ function tokenizeSql(src) {
       continue;
     }
     const two = src.slice(i, i + 2);
-    if (two === "!=" || two === "<>" || two === "<=" || two === ">=") {
+    if (two === "!=" || two === "<>" || two === "<=" || two === ">=" || two === "||") {
       tokens.push({ kind: "op", value: two });
       i += 2;
       continue;
@@ -1068,6 +1333,68 @@ class SqlParser {
     throw new Error(`SQL Syntax Error: expected identifier, got "${t ? t.value : "EOF"}".`);
   }
 
+  /** Top-level statement: `[WITH name [(cols)] AS (SELECT ...), ...] SELECT ... [;]`. */
+  parseQuery() {
+    const ctes = [];
+    if (this.matchKw("WITH")) {
+      if (this.matchKw("RECURSIVE")) {
+        throw new Error("SQL Error: WITH RECURSIVE is not supported by the offline engine.");
+      }
+      do {
+        const name = this.parseIdent();
+        let columns = null;
+        if (this.matchOp("(")) {
+          columns = [];
+          do {
+            columns.push(this.parseIdent());
+          } while (this.matchOp(","));
+          this.expectOp(")");
+        }
+        this.expectKw("AS");
+        this.expectOp("(");
+        const query = this.parseSelect();
+        this.expectOp(")");
+        ctes.push({ name, columns, query });
+      } while (this.matchOp(","));
+    }
+    const body = this.parseSelect();
+    this.matchOp(";");
+    if (this.pos < this.tokens.length) {
+      throw new Error(`SQL Syntax Error: unexpected token "${this.peek().value}".`);
+    }
+    return { ctes, body };
+  }
+
+  /** `( SELECT ... ) [AS] alias` derived table, or `name [AS] alias`. */
+  parseTableRef() {
+    if (this.matchOp("(")) {
+      const subquery = this.parseSelect();
+      this.expectOp(")");
+      let alias = null;
+      if (this.matchKw("AS")) {
+        alias = this.parseIdent();
+      } else if (this.peek() && this.peek().kind === "ident") {
+        alias = this.parseIdent();
+      }
+      this.subqueryCount = (this.subqueryCount || 0) + 1;
+      return { table: null, subquery, alias: alias ?? `subquery_${this.subqueryCount}` };
+    }
+    const table = this.parseIdent();
+    let alias = null;
+    if (this.matchKw("AS")) {
+      alias = this.parseIdent();
+    } else if (this.peek() && this.peek().kind === "ident") {
+      alias = this.parseIdent();
+    }
+    return { table, alias };
+  }
+
+  isSelectAhead() {
+    const t = this.peek();
+    return Boolean(t && t.kind === "kw" && t.value === "SELECT");
+  }
+
+  /** One SELECT (no trailing `;`), usable at top level or nested inside parentheses. */
   parseSelect() {
     const first = this.peek();
     if (!first || first.kind !== "kw" || first.value !== "SELECT") {
@@ -1090,13 +1417,9 @@ class SqlParser {
       select.push({ expr, alias });
     } while (this.matchOp(","));
 
-    this.expectKw("FROM");
-    const fromTable = this.parseIdent();
-    let fromAlias = null;
-    if (this.matchKw("AS")) {
-      fromAlias = this.parseIdent();
-    } else if (this.peek() && this.peek().kind === "ident") {
-      fromAlias = this.parseIdent();
+    let from = null;
+    if (this.matchKw("FROM")) {
+      from = this.parseTableRef();
     }
 
     const joins = [];
@@ -1114,16 +1437,13 @@ class SqlParser {
       } else {
         break;
       }
-      const jTable = this.parseIdent();
-      let jAlias = null;
-      if (this.matchKw("AS")) {
-        jAlias = this.parseIdent();
-      } else if (this.peek() && this.peek().kind === "ident") {
-        jAlias = this.parseIdent();
+      if (!from) {
+        throw new Error("SQL Syntax Error: JOIN requires a FROM clause.");
       }
+      const ref = this.parseTableRef();
       this.expectKw("ON");
       const on = this.parseOr();
-      joins.push({ type: joinType, table: jTable, alias: jAlias, on });
+      joins.push({ type: joinType, ...ref, on });
     }
 
     let where = null;
@@ -1135,7 +1455,7 @@ class SqlParser {
     if (this.matchKw("GROUP")) {
       this.expectKw("BY");
       do {
-        groupBy.push(this.parseAdd());
+        groupBy.push(this.parseConcat());
       } while (this.matchOp(","));
     }
 
@@ -1148,7 +1468,7 @@ class SqlParser {
     if (this.matchKw("ORDER")) {
       this.expectKw("BY");
       do {
-        const expr = this.parseAdd();
+        const expr = this.parseConcat();
         let dir = "ASC";
         if (this.matchKw("DESC")) dir = "DESC";
         else this.matchKw("ASC");
@@ -1175,15 +1495,10 @@ class SqlParser {
       }
     }
 
-    this.matchOp(";");
-    if (this.pos < this.tokens.length) {
-      throw new Error(`SQL Syntax Error: unexpected token "${this.peek().value}".`);
-    }
-
     return {
       distinct,
       select,
-      from: { table: fromTable, alias: fromAlias },
+      from,
       joins,
       where,
       groupBy,
@@ -1232,7 +1547,7 @@ class SqlParser {
   }
 
   parseComparison() {
-    let left = this.parseAdd();
+    let left = this.parseConcat();
     if (this.matchKw("IS")) {
       const not = this.matchKw("NOT");
       this.expectKw("NULL");
@@ -1241,23 +1556,28 @@ class SqlParser {
     const negated = this.matchKw("NOT");
     if (this.matchKw("IN")) {
       this.expectOp("(");
+      if (this.isSelectAhead()) {
+        const subquery = this.parseSelect();
+        this.expectOp(")");
+        return { type: "in", expr: left, subquery, list: [], not: negated };
+      }
       const list = [];
       if (!this.matchOp(")")) {
         do {
-          list.push(this.parseAdd());
+          list.push(this.parseConcat());
         } while (this.matchOp(","));
         this.expectOp(")");
       }
       return { type: "in", expr: left, list, not: negated };
     }
     if (this.matchKw("BETWEEN")) {
-      const low = this.parseAdd();
+      const low = this.parseConcat();
       this.expectKw("AND");
-      const high = this.parseAdd();
+      const high = this.parseConcat();
       return { type: "between", expr: left, low, high, not: negated };
     }
     if (this.matchKw("LIKE")) {
-      const right = this.parseAdd();
+      const right = this.parseConcat();
       return { type: "binary", op: negated ? "NOT LIKE" : "LIKE", left, right };
     }
     if (negated) {
@@ -1266,7 +1586,15 @@ class SqlParser {
     const t = this.peek();
     if (t && t.kind === "op" && ["=", "!=", "<>", "<", "<=", ">", ">="].includes(t.value)) {
       this.pos++;
-      return { type: "binary", op: t.value, left, right: this.parseAdd() };
+      return { type: "binary", op: t.value, left, right: this.parseConcat() };
+    }
+    return left;
+  }
+
+  parseConcat() {
+    let left = this.parseAdd();
+    while (this.matchOp("||")) {
+      left = { type: "binary", op: "||", left, right: this.parseAdd() };
     }
     return left;
   }
@@ -1314,6 +1642,11 @@ class SqlParser {
     if (!t) throw new Error("SQL Syntax Error: unexpected end of query.");
 
     if (this.matchOp("(")) {
+      if (this.isSelectAhead()) {
+        const query = this.parseSelect();
+        this.expectOp(")");
+        return { type: "subquery", query };
+      }
       const expr = this.parseOr();
       this.expectOp(")");
       return expr;
@@ -1329,7 +1662,7 @@ class SqlParser {
     if (this.matchKw("CASE")) {
       let operand = null;
       if (!this.peek() || this.peek().kind !== "kw" || this.peek().value !== "WHEN") {
-        operand = this.parseAdd();
+        operand = this.parseConcat();
       }
       const whens = [];
       while (this.matchKw("WHEN")) {

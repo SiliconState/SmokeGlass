@@ -18,7 +18,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check -p smokeglass-core --target wasm32-unknown-unknown
+cargo build -p smokeglass-wasm --target wasm32-wasip1 --release
 cargo deny check licenses
 ./web/build-wasm.sh
 npm --prefix web test
 ```
+
+Also:
+
+- Commit the rebuilt `web/wasm/smokeglass.wasm` whenever `core/` or `wasm/` changes (`./web/build-wasm.sh`).
+- Keep `docs/SPEC.md`, `docs/RISK_REGISTER.md`, and `CHANGELOG.md` in sync with any change to profiling, suppression, Airlock matching, or sandbox rules.
+- Sandbox changes must keep passing on Linux (with and without Landlock; set `SMOKEGLASS_REQUIRE_LANDLOCK=1` when your kernel has it) and on macOS (Seatbelt), which CI covers.

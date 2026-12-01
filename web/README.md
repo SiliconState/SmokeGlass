@@ -1,6 +1,8 @@
 # SmokeGlass Browser Workbench: *The Airlock Chamber*
 
-A zero-server, static browser application powered by the compiled Rust `smokeglass-core` WebAssembly binary (`wasm/smokeglass.wasm`) and a network-locked offline SQL Web Worker (`offline-worker.mjs`).
+A zero-server, static browser application powered by the compiled Rust `smokeglass-core` WebAssembly binary (`wasm/smokeglass.wasm`), a network-locked airlock Web Worker (`airlock-worker.mjs`) that runs every WASM call off the main thread and keeps one session Airlock gate per loaded table set, and a network-locked offline SQL Web Worker (`offline-worker.mjs`). When module workers are unavailable (for example on `file://`), the same airlock session runs on the main thread.
+
+The offline SQL engine is strictly read-only: `SELECT` with joins, aggregates, `HAVING`, `CASE`, `LIKE`, non-recursive `WITH` CTEs, derived tables in `FROM`/`JOIN`, and uncorrelated `IN (SELECT ...)` / scalar subqueries. `WITH RECURSIVE`, correlated subqueries, and every mutating statement are rejected.
 
 ## Features
 
@@ -26,10 +28,18 @@ Then open `http://127.0.0.1:8080/`.
 
 Deploy the `web/` directory directly as static files; no build step or bundler is required at runtime.
 
-For static hosts that support per-file HTTP response headers, adding the following header to `offline-worker.mjs` layers browser-engine CSP lockdown on top of the worker's frozen network globals:
+On hosts that cannot set response headers (for example GitHub Pages), the app itself refuses to boot when embedded in a frame and shows an "open in its own tab" link instead (clickjacking fallback). For static hosts that support custom HTTP response headers, also add header-level clickjacking protection on `index.html` (browsers ignore `frame-ancestors` inside `<meta http-equiv="Content-Security-Policy">`) and worker-level CSP lockdown on both workers:
 
 ```text
+# On index.html (clickjacking defense):
+Content-Security-Policy: frame-ancestors 'none'
+X-Frame-Options: DENY
+
+# On offline-worker.mjs (engine-level network lockdown):
 Content-Security-Policy: default-src 'none'; connect-src 'none'; script-src 'self'
+
+# On airlock-worker.mjs (same lockdown; it instantiates the WebAssembly module):
+Content-Security-Policy: default-src 'none'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'
 ```
 
 ## Rebuilding WASM & Running Tests

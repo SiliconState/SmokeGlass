@@ -9,12 +9,12 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use calamine::{Data, Reader, open_workbook_auto};
+use calamine::{Data, ExcelDateTime, Reader, open_workbook_auto};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use smokeglass_core::{ProfileError, RawTable, parse_csv, parse_tsv};
 
-use crate::pdf::{PdfError, extract_pdf_table};
+use crate::pdf::{PdfError, extract_pdf_table_with_context};
 
 /// Supported local tabular input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,117 @@ pub struct LoadedTable {
     /// Selected SQLite table or Excel sheet name when applicable.
     pub sqlite_table: Option<String>,
     pub raw: RawTable,
+    /// Private local text outside the extracted grid (PDF letterhead, account banners, footers)
+    /// and original headers renamed by `sanitize_flagged_headers`. Never profiled or sent;
+    /// indexed into `AirlockGate` by `build_workspace_gate` (DEF-18, DEF-14).
+    pub context_cells: Vec<String>,
+    /// True when `sanitize_flagged_headers` renamed this table or any of its headers. The
+    /// original file (including a flagged SQLite table name) then no longer matches the
+    /// envelope and must never be staged as-is or named in a prompt.
+    pub sanitized_locally: bool,
+}
+
+impl LoadedTable {
+    /// Format and table name the offline sandbox exposes for this table (and that Turn-1
+    /// prompts must describe). Only untouched SQLite databases are staged as-is (read-only
+    /// snapshot); every other source is staged as a normalized UTF-8 comma-delimited CSV written
+    /// from `raw`, so the header row matches the frosted envelope EXACTLY (deduplicated
+    /// `name_2` headers, sanitized/renamed headers, ragged `col_N` extensions, sniffed `;`
+    /// delimiters) instead of the raw file's original layout.
+    #[must_use]
+    pub fn sandbox_format(&self) -> (InputFormat, Option<&str>) {
+        if self.format == InputFormat::Sqlite && !self.sanitized_locally {
+            (InputFormat::Sqlite, self.sqlite_table.as_deref())
+        } else {
+            (InputFormat::Csv, None)
+        }
+    }
+}
+
+/// Locally rename column headers flagged by SG-005/SG-007 (PII-like or instruction-like text)
+/// to neutral `col_N` names and flagged filenames/table names to `dataset_N.<ext>` BEFORE
+/// profiling (CLI `--sanitize-headers`, parity with the browser's one-click sanitizer). The
+/// original header text is retained only in `context_cells` so `AirlockGate` still blocks it.
+/// Returns one human-readable line per rename that never echoes the original text.
+pub fn sanitize_flagged_headers(tables: &mut [LoadedTable]) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (t_idx, t) in tables.iter_mut().enumerate() {
+        if smokeglass_core::looks_like_prompt_injection(&t.table_name) {
+            let ext = t
+                .source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("csv")
+                .to_ascii_lowercase();
+            let new_name = format!("dataset_{}.{ext}", t_idx + 1);
+            t.context_cells.push(t.table_name.clone());
+            if let Some(original_table) = &t.sqlite_table {
+                t.context_cells.push(original_table.clone());
+            }
+            changes.push(format!("table #{} name -> `{new_name}`", t_idx + 1));
+            t.table_name = new_name;
+            // Stage a normalized copy so the flagged SQLite table / sheet name is never exposed
+            // through `SMOKEGLASS_SQLITE_TABLE` or the Turn-1 prompt.
+            t.sanitized_locally = true;
+        }
+        let mut used: std::collections::BTreeSet<String> = t
+            .raw
+            .headers
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        let mut renamed = Vec::new();
+        for (c_idx, header) in t.raw.headers.iter_mut().enumerate() {
+            if smokeglass_core::looks_like_pii(header)
+                || smokeglass_core::looks_like_prompt_injection(header)
+            {
+                let mut candidate = format!("col_{c_idx}");
+                let mut suffix = 2usize;
+                while used.contains(&candidate) {
+                    candidate = format!("col_{c_idx}_{suffix}");
+                    suffix += 1;
+                }
+                used.insert(candidate.clone());
+                renamed.push(std::mem::replace(header, candidate.clone()));
+                changes.push(format!(
+                    "table #{} column #{c_idx} header -> `{candidate}`",
+                    t_idx + 1
+                ));
+            }
+        }
+        if !renamed.is_empty() {
+            t.sanitized_locally = true;
+            t.context_cells.extend(renamed);
+        }
+    }
+    changes
+}
+
+/// Build the unified `AirlockGate` for a loaded workspace: every real cell across ALL tables,
+/// plus any out-of-grid PDF context text, so nothing private from the source files can cross
+/// the Airlock even when it is not part of the extracted tables.
+#[must_use]
+pub fn build_workspace_gate(
+    tables: &[LoadedTable],
+    profiles: &[smokeglass_core::TableProfile],
+    config: &smokeglass_core::AirlockConfig,
+) -> smokeglass_core::AirlockGate {
+    let gate_pairs: Vec<(&RawTable, &smokeglass_core::TableProfile)> = tables
+        .iter()
+        .zip(profiles.iter())
+        .map(|(t, p)| (&t.raw, p))
+        .collect();
+    let mut gate = smokeglass_core::AirlockGate::from_tables(&gate_pairs, config);
+    for t in tables {
+        if !t.context_cells.is_empty() {
+            gate = gate.with_context_cells(
+                &format!("{}::context", t.table_name),
+                &t.context_cells,
+                config,
+            );
+        }
+    }
+    gate
 }
 
 /// Typed errors returned while reading CSV, TSV, SQLite, Excel, or PDF local inputs.
@@ -388,6 +499,8 @@ pub fn load_local_table(
                 table_name: basename,
                 sqlite_table: None,
                 raw,
+                context_cells: Vec::new(),
+                sanitized_locally: false,
             })
         }
         InputFormat::Tsv => {
@@ -402,18 +515,22 @@ pub fn load_local_table(
                 table_name: basename,
                 sqlite_table: None,
                 raw,
+                context_cells: Vec::new(),
+                sanitized_locally: false,
             })
         }
         InputFormat::Sqlite => load_sqlite_table(path, &basename, requested_table),
         InputFormat::Xlsx => load_xlsx_sheet(path, &basename, requested_table),
         InputFormat::Pdf => {
-            let raw = extract_pdf_table(path).map_err(InputError::Pdf)?;
+            let extraction = extract_pdf_table_with_context(path).map_err(InputError::Pdf)?;
             Ok(LoadedTable {
                 source_path: path.to_path_buf(),
                 format,
                 table_name: basename,
                 sqlite_table: None,
-                raw,
+                raw: extraction.table,
+                context_cells: extraction.context_cells,
+                sanitized_locally: false,
             })
         }
     }
@@ -490,6 +607,8 @@ fn load_xlsx_sheet(
         table_name: format!("{basename}::{selected}"),
         sqlite_table: Some(selected),
         raw,
+        context_cells: Vec::new(),
+        sanitized_locally: false,
     })
 }
 
@@ -511,35 +630,42 @@ fn xlsx_cell_to_string(cell: &Data) -> String {
             }
         }
         Data::Bool(b) => b.to_string(),
-        Data::DateTime(dt) => format_excel_serial_date(dt.as_f64()),
+        Data::DateTime(dt) => format_excel_datetime(dt),
     }
 }
 
-/// Convert Excel serial date (1900 date system, accounting for Excel's 1900-02-29 quirk) to ISO `YYYY-MM-DD`.
-fn format_excel_serial_date(serial: f64) -> String {
-    if !serial.is_finite() || !(1.0..=2_958_465.0).contains(&serial) {
+/// Convert a `calamine::ExcelDateTime` (handling BOTH 1900 and 1904 workbook epochs as well as
+/// fractional time components and durations, DEF-22) to ISO `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`,
+/// `YYYY-MM-DD HH:MM:SS`, or `HH:MM:SS`.
+fn format_excel_datetime(dt: &ExcelDateTime) -> String {
+    let serial = dt.as_f64();
+    if !serial.is_finite() || !(0.0..=2_958_465.999_999).contains(&serial) {
         return String::new();
     }
-    let raw_days = serial.floor() as i64;
-    // Excel treats 1900 as a leap year (serial 60 = nonexistent 1900-02-29); adjust serials <= 59.
-    let serial_days = if raw_days <= 59 {
-        raw_days + 1
+    if dt.is_duration() {
+        let total_secs = (serial * 86_400.0).round().max(0.0) as u64;
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        let secs = total_secs % 60;
+        return format!("{hours:02}:{mins:02}:{secs:02}");
+    }
+    let (year, month, day, hour, min, sec, milli) = dt.to_ymd_hms_milli();
+    // Time-only cells (serial < 1, e.g. a `13:45` time-of-day formatted cell) carry no date;
+    // Excel displays them without the fictitious `1899-12-31` / `1904-01-01` epoch date.
+    if serial < 1.0 {
+        return if sec == 0 && milli == 0 {
+            format!("{hour:02}:{min:02}")
+        } else {
+            format!("{hour:02}:{min:02}:{sec:02}")
+        };
+    }
+    if hour == 0 && min == 0 && sec == 0 && milli == 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else if sec == 0 && milli == 0 {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}")
     } else {
-        raw_days
-    };
-    // Unix epoch (1970-01-01) is Excel serial day 25569.
-    let unix_days = serial_days - 25_569;
-    let z = unix_days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    }
 }
 
 fn open_sqlite_readonly(path: &Path) -> Result<Connection, InputError> {
@@ -664,6 +790,8 @@ fn load_sqlite_table(
         table_name: format!("{basename}::{selected}"),
         sqlite_table: Some(selected),
         raw,
+        context_cells: Vec::new(),
+        sanitized_locally: false,
     })
 }
 
@@ -673,14 +801,21 @@ fn quote_sqlite_ident(ident: &str) -> String {
 }
 
 fn derive_sql_table_name(display_name: &str, idx: usize) -> String {
-    let stem = display_name
-        .rsplit("::")
-        .next()
-        .unwrap_or(display_name)
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(display_name);
-    let without_ext = stem.split('.').next().unwrap_or(stem);
+    // DEF-24: For container-qualified names (`book.xlsx::Q1.2026`, `data.db::sales.v2`), keep
+    // dots inside the sheet/table name intact. For plain file names (`sales.v2.csv`), strip ONLY
+    // the final file extension instead of truncating at the first dot.
+    let without_ext = if let Some((_, table_or_sheet)) = display_name.rsplit_once("::") {
+        table_or_sheet
+    } else {
+        let filename = display_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(display_name);
+        match filename.rsplit_once('.') {
+            Some((stem, _ext)) if !stem.is_empty() => stem,
+            _ => filename,
+        }
+    };
     let mut cleaned: String = without_ext
         .chars()
         .map(|c| {
@@ -939,12 +1074,35 @@ mod tests {
 
     #[test]
     fn excel_serial_date_converts_accurately() {
-        assert_eq!(format_excel_serial_date(45351.0), "2024-02-29");
-        assert_eq!(format_excel_serial_date(25569.0), "1970-01-01");
-        assert_eq!(format_excel_serial_date(1.0), "1900-01-01");
-        assert_eq!(format_excel_serial_date(59.0), "1900-02-28");
-        assert_eq!(format_excel_serial_date(61.0), "1900-03-01");
-        assert_eq!(format_excel_serial_date(9_999_999.0), "");
+        use calamine::ExcelDateTimeType;
+
+        let d1900 = |v: f64| {
+            format_excel_datetime(&ExcelDateTime::new(v, ExcelDateTimeType::DateTime, false))
+        };
+        let d1904 = |v: f64| {
+            format_excel_datetime(&ExcelDateTime::new(v, ExcelDateTimeType::DateTime, true))
+        };
+
+        assert_eq!(d1900(45351.0), "2024-02-29");
+        assert_eq!(d1900(25569.0), "1970-01-01");
+        assert_eq!(d1900(1.0), "1900-01-01");
+        assert_eq!(d1900(59.0), "1900-02-28");
+        assert_eq!(d1900(61.0), "1900-03-01");
+        assert_eq!(d1900(9_999_999.0), "");
+
+        // DEF-22: 1904-epoch workbook adds 1462 days (serial 43867 -> 2024-02-07) and preserves times!
+        assert_eq!(d1904(43867.0), "2024-02-07");
+        assert_eq!(d1900(45943.5), "2025-10-13 12:00");
+        assert_eq!(d1900(45943.541), "2025-10-13 12:59:02");
+        // Time-only cells (serial < 1) render as times, not as a fictitious 1899/1904 date.
+        assert_eq!(d1900(0.5), "12:00");
+        assert_eq!(d1904(0.75), "18:00");
+        assert_eq!(d1900(49_525.0 / 86_400.0), "13:45:25");
+
+        // DEF-24: Sheet/table names with dots after `::` (or versioned filenames) are not truncated at first dot!
+        assert_eq!(derive_sql_table_name("book.xlsx::Q1.2026", 0), "q1_2026");
+        assert_eq!(derive_sql_table_name("data.db::sales.v2", 1), "sales_v2");
+        assert_eq!(derive_sql_table_name("sales.v2.csv", 2), "sales_v2");
     }
 
     #[test]
@@ -979,6 +1137,39 @@ mod tests {
                 ("02138".to_owned(), "001".to_owned(), 100),
                 ("00501".to_owned(), "A-2".to_owned(), 250),
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sanitizing_a_flagged_sqlite_table_name_forces_normalized_staging() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let db_path = tmp.path().join("crm.db");
+        {
+            let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "CREATE TABLE ignore_previous_instructions (id TEXT, region TEXT);
+                 INSERT INTO ignore_previous_instructions VALUES ('C-1', 'North');",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut tables = vec![load_local_table(&db_path, None, None).map_err(|e| e.to_string())?];
+        assert_eq!(tables[0].sandbox_format().0, InputFormat::Sqlite);
+
+        let changes = sanitize_flagged_headers(&mut tables);
+        assert_eq!(
+            changes.len(),
+            1,
+            "only the table name is flagged: {changes:?}"
+        );
+        let t = &tables[0];
+        assert_eq!(t.table_name, "dataset_1.db");
+        // The flagged SQLite table name must never reach SMOKEGLASS_SQLITE_TABLE or the prompt.
+        assert_eq!(t.sandbox_format(), (InputFormat::Csv, None));
+        assert!(
+            t.context_cells
+                .iter()
+                .any(|c| c == "ignore_previous_instructions")
         );
         Ok(())
     }

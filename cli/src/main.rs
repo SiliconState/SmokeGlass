@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use smokeglass_cli::input::{
-    InputFormat, LoadedTable, list_container_tables, load_local_table, parse_table_spec,
+    InputFormat, LoadedTable, build_workspace_gate, list_container_tables, load_local_table,
+    parse_table_spec, sanitize_flagged_headers,
 };
 use smokeglass_cli::llm::{LlmConfig, LlmError, LlmProvider, OutboundInspection};
 use smokeglass_cli::pipeline::{
@@ -120,7 +121,7 @@ fn cmd_tables(args: &[String]) -> ExitCode {
 fn cmd_profile(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict]"
+            "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict] [--sanitize-headers]"
         );
         return ExitCode::from(2);
     }
@@ -134,13 +135,14 @@ fn cmd_profile(args: &[String]) -> ExitCode {
     let mut seed = 42u64;
     let mut pretty = false;
     let mut strict = false;
+    let mut sanitize_headers = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict]"
+                    "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict] [--sanitize-headers]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -206,6 +208,7 @@ fn cmd_profile(args: &[String]) -> ExitCode {
             }
             "--pretty" => pretty = true,
             "--strict" => strict = true,
+            "--sanitize-headers" => sanitize_headers = true,
             flag if flag.starts_with('-') => {
                 eprintln!("smokeglass profile: unknown flag `{flag}`");
                 return ExitCode::from(2);
@@ -225,12 +228,12 @@ fn cmd_profile(args: &[String]) -> ExitCode {
 
     let Some(input_path) = input_path else {
         eprintln!(
-            "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict]"
+            "usage: smokeglass profile <FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--rows <N>] [--k <N>] [--seed <N>] [--pretty] [--strict] [--sanitize-headers]"
         );
         return ExitCode::from(2);
     };
 
-    let tables = match load_workspace_tables(
+    let mut tables = match load_workspace_tables(
         Path::new(&input_path),
         explicit_format,
         sqlite_table.as_deref(),
@@ -242,6 +245,12 @@ fn cmd_profile(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if sanitize_headers {
+        // DEF-14: rename SG-005/SG-007 flagged headers and filenames locally before profiling.
+        for change in sanitize_flagged_headers(&mut tables) {
+            eprintln!("smokeglass profile: sanitized locally: {change}");
+        }
+    }
 
     let cfg = ProfileConfig {
         k_anonymity_threshold: k_threshold,
@@ -249,13 +258,15 @@ fn cmd_profile(args: &[String]) -> ExitCode {
     };
 
     let mut profiles: Vec<TableProfile> = Vec::with_capacity(tables.len());
-    let mut synthetics = Vec::with_capacity(tables.len());
-    let mut envelopes: Vec<FrostedEnvelope> = Vec::with_capacity(tables.len());
     let mut flagged = Vec::new();
-    for (idx, tbl) in tables.iter().enumerate() {
-        let prof = profile_table(&tbl.table_name, &tbl.raw, &cfg);
-        let synth_seed = seed.wrapping_add((idx as u64).wrapping_mul(1_000_003));
-        let synth = generate_synthetic_table(&prof, synth_rows, synth_seed);
+    for tbl in &tables {
+        let mut prof = profile_table(&tbl.table_name, &tbl.raw, &cfg);
+        if tbl.format == InputFormat::Pdf {
+            prof.extraction_confidence = Some("low_pdf_layout".to_owned());
+        }
+        if smokeglass_core::looks_like_prompt_injection(&tbl.table_name) {
+            flagged.push(format!("filename::{}", tbl.table_name));
+        }
         if prof.has_header_warnings() {
             for h in prof.flagged_headers() {
                 if tables.len() > 1 {
@@ -265,56 +276,78 @@ fn cmd_profile(args: &[String]) -> ExitCode {
                 }
             }
         }
-        envelopes.push(FrostedEnvelope::from_profile(&prof, &synth));
-        synthetics.push(synth);
         profiles.push(prof);
     }
 
-    let rendered = if tables.len() == 1 {
-        if pretty {
-            envelopes[0].to_json_pretty()
-        } else {
-            envelopes[0].to_json_compact()
-        }
-    } else {
-        let ws_pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
-            profiles.iter().zip(synthetics.iter()).collect();
-        let ws = WorkspaceEnvelope::from_profiles(&ws_pairs);
-        if pretty {
-            ws.to_json_pretty()
-        } else {
-            ws.to_json_compact()
-        }
-    };
-
-    let envelope_json = match rendered {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("smokeglass profile: failed to serialize envelope: {err}");
-            return ExitCode::from(1);
-        }
-    };
+    if k_threshold < 3 {
+        eprintln!(
+            "WARNING (DEF-13): --k {k_threshold} weakens rare-category suppression (k=1 releases every category verbatim to the LLM)."
+        );
+    }
 
     if !flagged.is_empty() {
         eprintln!(
-            "WARNING (SG-005): column header(s) resemble PII and should be reviewed before sending: {}",
+            "WARNING (SG-005/SG-007): column header(s) or filename(s) resemble PII or prompt instructions and should be reviewed before sending: {}",
             flagged.join(", ")
         );
     }
 
-    // Self-check our own frosted envelope through AirlockGate across ALL tables before printing!
+    // Self-check our own frosted envelope through AirlockGate across ALL tables,
+    // re-rolling synthetic seeds up to 16 times if a random placeholder collides with a real cell.
     let airlock_cfg = AirlockConfig {
         min_token_len: if strict { 3 } else { 4 },
     };
-    let gate_pairs: Vec<(&smokeglass_core::RawTable, &TableProfile)> = tables
-        .iter()
-        .zip(profiles.iter())
-        .map(|(t, p)| (&t.raw, p))
-        .collect();
-    let gate = AirlockGate::from_tables(&gate_pairs, &airlock_cfg);
-    match gate.inspect_outbound(&envelope_json) {
+    let gate = build_workspace_gate(&tables, &profiles, &airlock_cfg);
+
+    let mut final_json = String::new();
+    let mut final_verdict = EgressVerdict::Allow;
+    for attempt in 0..16u64 {
+        let attempt_base = seed.wrapping_add(attempt.wrapping_mul(104_729));
+        let mut synthetics = Vec::with_capacity(profiles.len());
+        let mut envelopes: Vec<FrostedEnvelope> = Vec::with_capacity(profiles.len());
+        for (idx, prof) in profiles.iter().enumerate() {
+            let synth_seed = attempt_base.wrapping_add((idx as u64).wrapping_mul(1_000_003));
+            let synth = generate_synthetic_table(prof, synth_rows, synth_seed);
+            envelopes.push(FrostedEnvelope::from_profile(prof, &synth));
+            synthetics.push(synth);
+        }
+
+        let rendered = if tables.len() == 1 {
+            if pretty {
+                envelopes[0].to_json_pretty()
+            } else {
+                envelopes[0].to_json_compact()
+            }
+        } else {
+            let ws_pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
+                profiles.iter().zip(synthetics.iter()).collect();
+            let ws = WorkspaceEnvelope::from_profiles(&ws_pairs);
+            if pretty {
+                ws.to_json_pretty()
+            } else {
+                ws.to_json_compact()
+            }
+        };
+
+        let envelope_json = match rendered {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("smokeglass profile: failed to serialize envelope: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let verdict = gate.inspect_outbound(&envelope_json);
+        final_json = envelope_json;
+        let is_allow = matches!(verdict, EgressVerdict::Allow);
+        final_verdict = verdict;
+        if is_allow || synth_rows == 0 {
+            break;
+        }
+    }
+
+    match final_verdict {
         EgressVerdict::Allow => {
-            println!("{envelope_json}");
+            println!("{final_json}");
             ExitCode::SUCCESS
         }
         EgressVerdict::Block(leaks) => {
@@ -340,7 +373,7 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
         .is_some_and(|a| matches!(a, "-h" | "--help"))
     {
         println!(
-            "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict]"
+            "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict] [--sanitize-headers]"
         );
         return ExitCode::SUCCESS;
     }
@@ -351,13 +384,14 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
     let mut sqlite_table: Option<String> = None;
     let mut k_threshold = 5usize;
     let mut strict = false;
+    let mut sanitize_headers = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict]"
+                    "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict] [--sanitize-headers]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -406,6 +440,7 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
                 k_threshold = v;
             }
             "--strict" => strict = true,
+            "--sanitize-headers" => sanitize_headers = true,
             flag if flag.starts_with('-') => {
                 eprintln!("smokeglass check-egress: unknown flag `{flag}`");
                 return ExitCode::from(2);
@@ -417,7 +452,7 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
 
     if positionals.len() != 2 {
         eprintln!(
-            "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict]"
+            "usage: smokeglass check-egress <PRIVATE_FILE> <OUTBOUND_PAYLOAD_FILE> [--join <FILE[:TABLE]>]... [--format csv|tsv|sqlite|xlsx|pdf] [--table <NAME>] [--k <N>] [--strict] [--sanitize-headers]"
         );
         return ExitCode::from(2);
     }
@@ -425,7 +460,7 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
     let input_path = &positionals[0];
     let payload_path = &positionals[1];
 
-    let tables = match load_workspace_tables(
+    let mut tables = match load_workspace_tables(
         Path::new(input_path),
         explicit_format,
         sqlite_table.as_deref(),
@@ -437,6 +472,12 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if sanitize_headers {
+        // DEF-14: rename SG-005/SG-007 flagged headers and filenames locally before profiling.
+        for change in sanitize_flagged_headers(&mut tables) {
+            eprintln!("smokeglass check-egress: sanitized locally: {change}");
+        }
+    }
 
     let payload_text = match fs::read_to_string(payload_path) {
         Ok(c) => c,
@@ -457,14 +498,17 @@ fn cmd_check_egress(args: &[String]) -> ExitCode {
     let airlock_cfg = AirlockConfig {
         min_token_len: if strict { 3 } else { 4 },
     };
-    let gate_pairs: Vec<(&smokeglass_core::RawTable, &TableProfile)> = tables
-        .iter()
-        .zip(profiles.iter())
-        .map(|(t, p)| (&t.raw, p))
-        .collect();
-    let gate = AirlockGate::from_tables(&gate_pairs, &airlock_cfg);
+    let gate = build_workspace_gate(&tables, &profiles, &airlock_cfg);
 
     match gate.inspect_outbound(&payload_text) {
+        EgressVerdict::Allow if gate.is_unprotected() => {
+            // DEF-03: fail closed. Zero guarded tokens means "allow" would carry no meaning.
+            eprintln!(
+                "AIRLOCK NOT PROTECTED: 0 private tokens are guarded for {} non-empty cell(s) (values too short to index); refusing to certify `{payload_path}`. Retry with --strict or keep the analysis offline.",
+                gate.total_non_empty_cells()
+            );
+            ExitCode::from(1)
+        }
         EgressVerdict::Allow => {
             println!(
                 "AIRLOCK ALLOW: 0 leaks across {} indexed private token(s) ({} outbound bytes).",
@@ -524,6 +568,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut require_net_namespace = false;
     let mut show_script = false;
     let mut strict = false;
+    let mut sanitize_headers = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -701,6 +746,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             "--require-net-namespace" => require_net_namespace = true,
             "--show-script" => show_script = true,
             "--strict" => strict = true,
+            "--sanitize-headers" => sanitize_headers = true,
             flag if flag.starts_with('-') => {
                 eprintln!("smokeglass run: unknown flag `{flag}`");
                 return ExitCode::from(2);
@@ -729,7 +775,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let tables = match load_workspace_tables(
+    let mut tables = match load_workspace_tables(
         Path::new(&input_path),
         explicit_format,
         sqlite_table.as_deref(),
@@ -741,6 +787,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if sanitize_headers {
+        // DEF-14: rename SG-005/SG-007 flagged headers and filenames locally before profiling.
+        for change in sanitize_flagged_headers(&mut tables) {
+            eprintln!("smokeglass run: sanitized locally: {change}");
+        }
+    }
 
     // If `--html-report` or `--export-spindle` was requested without `--out-dir`, stage exported
     // sandbox outputs into a temporary directory so CSV artifacts can be captured cleanly.
@@ -769,6 +821,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
         .to_owned();
     let api_key = env::var(&key_var).ok();
 
+    if k_threshold < 3 {
+        eprintln!(
+            "WARNING (DEF-13): --k {k_threshold} weakens rare-category suppression (k=1 releases every category verbatim to the LLM)."
+        );
+    }
+
     let pipeline_cfg = PipelineConfig {
         prompt: prompt_text.clone(),
         profile: ProfileConfig {
@@ -795,6 +853,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             python_bin: "python3".to_owned(),
             timeout: Duration::from_secs(timeout_secs),
             require_net_namespace,
+            os_isolation: true,
             export_out_dir: out_dir,
         },
     };
@@ -820,7 +879,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             if !warned_headers_once && !inspection.flagged_headers.is_empty() {
                 warned_headers_once = true;
                 eprintln!(
-                    "WARNING (SG-005): column header(s) resemble PII: {}",
+                    "WARNING (SG-005/SG-007): column header(s) or filename(s) resemble PII or prompt instructions: {}",
                     inspection.flagged_headers.join(", ")
                 );
             }
@@ -854,7 +913,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
                 eprintln!(
                     "smokeglass: completed locally offline ({}, tables: {}, turns: {}, repairs: {}, egress log: `{}`).",
-                    exec.isolation_mode.as_str(),
+                    exec.isolation_label(),
                     report.profiles.len(),
                     report.turns_used,
                     report.repair_turns_used,
@@ -907,6 +966,23 @@ fn cmd_run(args: &[String]) -> ExitCode {
             }
 
             if let Some(spindle_path) = &export_spindle_path {
+                // Scan exported output artifacts against the local AirlockGate so manifest.json
+                // truthfully flags when outputs/ contain private cell values (DEF-11).
+                let gate = build_workspace_gate(&tables, &report.profiles, &pipeline_cfg.airlock);
+                // Scan exactly what gets packed: files the bundler can read, plus the report.
+                let mut outputs_contain_private_cells =
+                    report.execution.as_ref().is_some_and(|exec| {
+                        exec.exported_files.iter().any(|path| {
+                            fs::read(path).is_ok_and(|bytes| {
+                                artifact_may_contain_private_cells(&gate, &bytes)
+                            })
+                        })
+                    });
+                if !outputs_contain_private_cells && let Some(ref html) = rendered_html {
+                    outputs_contain_private_cells =
+                        artifact_may_contain_private_cells(&gate, html.as_bytes());
+                }
+
                 match export_pipeline_to_spindle(
                     &report,
                     &prompt_text,
@@ -914,12 +990,20 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     rendered_html,
                     spindle_path,
                     VERSION,
+                    outputs_contain_private_cells,
                 ) {
                     Ok(bytes) => {
-                        eprintln!(
-                            "Exported .spindle workflow bundle ({bytes} bytes, zero raw private inputs): {}",
-                            spindle_path.display()
-                        );
+                        if outputs_contain_private_cells {
+                            eprintln!(
+                                "Exported .spindle workflow bundle ({bytes} bytes, WARNING: outputs contain private cells; keep local): {}",
+                                spindle_path.display()
+                            );
+                        } else {
+                            eprintln!(
+                                "Exported .spindle workflow bundle ({bytes} bytes, zero raw private inputs): {}",
+                                spindle_path.display()
+                            );
+                        }
                     }
                     Err(err) => {
                         eprintln!("smokeglass run: failed to export .spindle bundle: {err}");
@@ -1037,10 +1121,24 @@ fn cmd_report(args: &[String]) -> ExitCode {
     }
 }
 
+/// Fail-closed check of one exported artifact before it is packed into a `.spindle` bundle (DEF-11):
+/// true when it contains an indexed private value, when the gate guards nothing for non-empty
+/// tables, or when it is not UTF-8 text (binary or compressed content cannot be verified, so it
+/// is treated as private).
+fn artifact_may_contain_private_cells(gate: &AirlockGate, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    gate.is_unprotected() || !matches!(gate.inspect_outbound(text), EgressVerdict::Allow)
+}
+
 fn cmd_export_spindle(args: &[String]) -> ExitCode {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: smokeglass export-spindle --out <BUNDLE.SPINDLE> --envelope <JSON_FILE> --script <SCRIPT_FILE> [--egress-log <NDJSON>] [--prompt <TEXT>] [--output <LOCAL_RESULT_FILE>]... [--html-report <HTML_FILE>]"
+            "usage: smokeglass export-spindle --out <BUNDLE.SPINDLE> --envelope <JSON_FILE> --script <SCRIPT_FILE> [--egress-log <NDJSON>] [--prompt <TEXT>] [--output <LOCAL_RESULT_FILE>]... [--html-report <HTML_FILE>] [--private <FILE[:TABLE]>]..."
         );
         return if args.is_empty() {
             ExitCode::from(2)
@@ -1056,6 +1154,7 @@ fn cmd_export_spindle(args: &[String]) -> ExitCode {
     let mut prompt = "Local offline Smokeglass analysis session".to_owned();
     let mut output_files: Vec<PathBuf> = Vec::new();
     let mut html_report_file: Option<PathBuf> = None;
+    let mut private_specs: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1117,6 +1216,14 @@ fn cmd_export_spindle(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 html_report_file = Some(PathBuf::from(p));
+            }
+            "--private" => {
+                i += 1;
+                let Some(spec) = args.get(i) else {
+                    eprintln!("smokeglass export-spindle: --private requires <FILE[:TABLE]>");
+                    return ExitCode::from(2);
+                };
+                private_specs.push(spec.clone());
             }
             flag => {
                 eprintln!("smokeglass export-spindle: unknown argument `{flag}`");
@@ -1213,6 +1320,39 @@ fn cmd_export_spindle(args: &[String]) -> ExitCode {
 
     let table_summaries = extract_table_summaries_from_envelope_json(&envelope_json);
 
+    // DEF-11: the manifest may only claim outputs are free of private cells after verifying them
+    // against the private source data. Without `--private`, outputs are assumed private.
+    let has_artifacts = !outputs.is_empty() || html_report.is_some();
+    let outputs_contain_private_cells = if let Some((first, rest)) = private_specs.split_first() {
+        let (primary_path, primary_table) = parse_table_spec(first);
+        let tables =
+            match load_workspace_tables(&primary_path, None, primary_table.as_deref(), rest) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("smokeglass export-spindle: --private: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+        let profile_cfg = ProfileConfig::default();
+        let profiles: Vec<TableProfile> = tables
+            .iter()
+            .map(|t| profile_table(&t.table_name, &t.raw, &profile_cfg))
+            .collect();
+        let gate = build_workspace_gate(&tables, &profiles, &AirlockConfig::default());
+        outputs
+            .iter()
+            .map(|o| o.bytes.as_slice())
+            .chain(html_report.as_deref().map(str::as_bytes))
+            .any(|bytes| artifact_may_contain_private_cells(&gate, bytes))
+    } else {
+        if has_artifacts {
+            eprintln!(
+                "smokeglass export-spindle: outputs were not verified against private data (pass --private <FILE[:TABLE]> to scan them); the manifest marks them as possibly containing private cells."
+            );
+        }
+        has_artifacts
+    };
+
     let input = SpindleBundleInput {
         producer_version: VERSION.to_owned(),
         created_utc: now_utc_iso8601(),
@@ -1224,12 +1364,13 @@ fn cmd_export_spindle(args: &[String]) -> ExitCode {
         table_summaries,
         outputs,
         html_report,
+        outputs_contain_private_cells,
     };
 
     match export_spindle_bundle(&input, &out_spindle) {
         Ok(bytes) => {
             println!(
-                "Exported .spindle workflow bundle ({bytes} bytes, spindle-bundle-v1, includes_raw_private_inputs=false): {}",
+                "Exported .spindle workflow bundle ({bytes} bytes, spindle-bundle-v1, outputs_contain_private_cells={outputs_contain_private_cells}): {}",
                 out_spindle.display()
             );
             ExitCode::SUCCESS
@@ -1331,9 +1472,10 @@ fn print_run_usage() {
            --timeout <SECS>             Offline execution timeout in seconds (default: 30, >= 1)\n\
            --dry-run                    Inspect & log prompt without sending network bytes\n\
            --inspect                    Show exact outbound bytes and ask confirmation before every send\n\
-           --require-net-namespace      Fail closed if Linux `unshare --user --net` is unavailable\n\
+           --require-net-namespace      Fail closed if no OS network isolation (Linux netns or macOS Seatbelt) is available\n\
            --show-script                Print the generated Python script to stderr\n\
-           --strict                     Strict Airlock indexing (min_token_len = 3)"
+           --strict                     Strict Airlock indexing (min_token_len = 3)\n\
+           --sanitize-headers           Rename PII-like / instruction-like headers and filenames to col_N / dataset_N locally"
     );
 }
 

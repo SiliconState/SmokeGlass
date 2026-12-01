@@ -16,14 +16,14 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smokeglass_core::{
-    AirlockConfig, AirlockGate, EGRESS_LOG_SCHEMA, EgressPurpose, FrostedEnvelope, PrivacyReceipt,
+    AirlockConfig, EGRESS_LOG_SCHEMA, EgressPurpose, FrostedEnvelope, PrivacyReceipt,
     ProfileConfig, ReportConfig, SpindleBundleInput, SpindleError, SpindleOutputArtifact,
     SpindleTableSummary, TableProfile, WorkspaceEnvelope, build_spindle_bundle,
     generate_synthetic_table, parse_csv, parse_tsv, profile_table, render_html_report,
     scrub_traceback,
 };
 
-use crate::input::{LoadedTable, assign_sql_table_names};
+use crate::input::{LoadedTable, assign_sql_table_names, build_workspace_gate};
 use crate::llm::{
     AirlockedTransport, LlmConfig, LlmError, OutboundInspection, TransportOutcome,
     build_analysis_prompts, build_repair_prompt, build_workspace_analysis_prompts,
@@ -141,19 +141,18 @@ where
         return Err(PipelineError::EmptyWorkspace);
     };
 
-    // 1. Local frosted profiling & type-system-blindfolded synthetic row generation per table.
+    // 1. Local frosted profiling per table.
     let mut profiles = Vec::with_capacity(tables.len());
-    let mut synthetics = Vec::with_capacity(tables.len());
-    let mut envelopes = Vec::with_capacity(tables.len());
     let mut flagged_headers = Vec::new();
 
-    for (idx, tbl) in tables.iter().enumerate() {
-        let prof = profile_table(&tbl.table_name, &tbl.raw, &config.profile);
-        let synth_seed = config
-            .seed
-            .wrapping_add((idx as u64).wrapping_mul(1_000_003));
-        let synth = generate_synthetic_table(&prof, config.synthetic_rows, synth_seed);
-        let env = FrostedEnvelope::from_profile(&prof, &synth);
+    for tbl in tables {
+        let mut prof = profile_table(&tbl.table_name, &tbl.raw, &config.profile);
+        if tbl.format == crate::input::InputFormat::Pdf {
+            prof.extraction_confidence = Some("low_pdf_layout".to_owned());
+        }
+        if smokeglass_core::looks_like_prompt_injection(&tbl.table_name) {
+            flagged_headers.push(format!("filename::{}", tbl.table_name));
+        }
         for hdr in prof.flagged_headers() {
             if tables.len() > 1 {
                 flagged_headers.push(format!("{}::{}", tbl.table_name, hdr));
@@ -162,51 +161,78 @@ where
             }
         }
         profiles.push(prof);
-        synthetics.push(synth);
-        envelopes.push(env);
     }
 
     // 2. Build unified AirlockGate across ALL private tables in the workspace.
-    let gate_pairs: Vec<(&smokeglass_core::RawTable, &TableProfile)> = tables
-        .iter()
-        .zip(profiles.iter())
-        .map(|(t, p)| (&t.raw, p))
-        .collect();
-    let gate = AirlockGate::from_tables(&gate_pairs, &config.airlock);
+    let gate = build_workspace_gate(tables, &profiles, &config.airlock);
+
+    // 3. Type-system-blindfolded synthetic row generation + Turn-1 envelope assembly,
+    // re-rolling the seed up to 16 times if a random placeholder ever collides with a real cell.
+    let mut built_turn1 = None;
+    for attempt in 0..16u64 {
+        let attempt_base = config.seed.wrapping_add(attempt.wrapping_mul(104_729));
+        let mut synthetics = Vec::with_capacity(profiles.len());
+        let mut envelopes = Vec::with_capacity(profiles.len());
+        for (idx, prof) in profiles.iter().enumerate() {
+            let synth_seed = attempt_base.wrapping_add((idx as u64).wrapping_mul(1_000_003));
+            let synth = generate_synthetic_table(prof, config.synthetic_rows, synth_seed);
+            let env = FrostedEnvelope::from_profile(prof, &synth);
+            synthetics.push(synth);
+            envelopes.push(env);
+        }
+
+        let (workspace_envelope, envelope_json, system_prompt, user_prompt) = if tables.len() == 1 {
+            let primary_env = &envelopes[0];
+            let env_json = primary_env
+                .to_json_pretty()
+                .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
+            let (sandbox_format, sandbox_table) = primary.sandbox_format();
+            let (sys, usr) =
+                build_analysis_prompts(primary_env, sandbox_format, sandbox_table, &config.prompt)
+                    .map_err(PipelineError::Llm)?;
+            (None, env_json, sys, usr)
+        } else {
+            let ws_pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
+                profiles.iter().zip(synthetics.iter()).collect();
+            let ws = WorkspaceEnvelope::from_profiles(&ws_pairs);
+            let env_json = ws
+                .to_json_pretty()
+                .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
+            let sql_names = assign_sql_table_names(tables);
+            let mappings: Vec<(String, String)> = tables
+                .iter()
+                .zip(sql_names)
+                .map(|(t, sql)| (t.table_name.clone(), sql))
+                .collect();
+            let (sys, usr) = build_workspace_analysis_prompts(&ws, &mappings, &config.prompt)
+                .map_err(PipelineError::Llm)?;
+            (Some(ws), env_json, sys, usr)
+        };
+
+        let clean = matches!(
+            gate.inspect_outbound(&envelope_json),
+            smokeglass_core::EgressVerdict::Allow
+        );
+        built_turn1 = Some((
+            envelopes,
+            workspace_envelope,
+            envelope_json,
+            system_prompt,
+            user_prompt,
+        ));
+        if clean || config.synthetic_rows == 0 {
+            break;
+        }
+    }
+
+    let Some((envelopes, workspace_envelope, envelope_json, system_prompt, user_prompt)) =
+        built_turn1
+    else {
+        return Err(PipelineError::EmptyWorkspace);
+    };
+
     let mut transport = AirlockedTransport::new(config.llm.clone(), gate, flagged_headers)
         .map_err(PipelineError::Llm)?;
-
-    // 3. Build Turn-1 prompts (`FrostedEnvelope` for 1 table, `WorkspaceEnvelope` for >= 2).
-    let (workspace_envelope, envelope_json, system_prompt, user_prompt) = if tables.len() == 1 {
-        let primary_env = &envelopes[0];
-        let env_json = primary_env
-            .to_json_pretty()
-            .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
-        let (sys, usr) = build_analysis_prompts(
-            primary_env,
-            primary.format,
-            primary.sqlite_table.as_deref(),
-            &config.prompt,
-        )
-        .map_err(PipelineError::Llm)?;
-        (None, env_json, sys, usr)
-    } else {
-        let ws_pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
-            profiles.iter().zip(synthetics.iter()).collect();
-        let ws = WorkspaceEnvelope::from_profiles(&ws_pairs);
-        let env_json = ws
-            .to_json_pretty()
-            .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
-        let sql_names = assign_sql_table_names(tables);
-        let mappings: Vec<(String, String)> = tables
-            .iter()
-            .zip(sql_names)
-            .map(|(t, sql)| (t.table_name.clone(), sql))
-            .collect();
-        let (sys, usr) = build_workspace_analysis_prompts(&ws, &mappings, &config.prompt)
-            .map_err(PipelineError::Llm)?;
-        (Some(ws), env_json, sys, usr)
-    };
 
     let primary_profile = profiles[0].clone();
     let primary_envelope = envelopes[0].clone();
@@ -411,7 +437,8 @@ pub fn export_html_report_from_csv(
 }
 
 /// Export a completed `PipelineReport` session into an open `.spindle` ZIP bundle (`spindle-bundle-v1`,
-/// Milestone M4). Never includes raw private input files.
+/// Milestone M4). Never includes raw private input files; marks `outputs_contain_private_cells`
+/// truthfully when exported script outputs carry private cell values.
 pub fn export_pipeline_to_spindle(
     report: &PipelineReport,
     prompt: &str,
@@ -419,6 +446,7 @@ pub fn export_pipeline_to_spindle(
     html_report: Option<String>,
     out_spindle_path: &Path,
     producer_version: &str,
+    outputs_contain_private_cells: bool,
 ) -> Result<usize, PipelineError> {
     let egress_log_ndjson = fs::read_to_string(egress_log_path).unwrap_or_default();
     let script_source = report.final_script.clone().unwrap_or_default();
@@ -459,6 +487,7 @@ pub fn export_pipeline_to_spindle(
         table_summaries,
         outputs,
         html_report,
+        outputs_contain_private_cells,
     };
 
     export_spindle_bundle(&input, out_spindle_path)

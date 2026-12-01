@@ -69,11 +69,11 @@ export async function compileSmokeglassModule(wasmUrl = new URL("./wasm/smokegla
  * Each invocation gets a fresh linear memory so zero private data persists across calls.
  *
  * @param {WebAssembly.Module} wasmModule
- * @param {Record<string, unknown>} request
+ * @param {Record<string, unknown> | string} request request object, or pre-serialized JSON text
  * @returns {any}
  */
 export function runWasmRpcSync(wasmModule, request) {
-  const stdinBytes = textEncoder.encode(JSON.stringify(request));
+  const stdinBytes = textEncoder.encode(typeof request === "string" ? request : JSON.stringify(request));
   let stdinOffset = 0;
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -198,6 +198,22 @@ function decodeChunks(chunks) {
 }
 
 /**
+ * Serialize `request` and splice pre-serialized JSON values in verbatim (e.g. a cached multi-MB
+ * Airlock gate snapshot) without re-stringifying them on every call.
+ * @param {Record<string, unknown>} request
+ * @param {Record<string, string | null | undefined>} rawJsonFields
+ */
+function serializeRequest(request, rawJsonFields) {
+  let json = JSON.stringify(request);
+  for (const [key, text] of Object.entries(rawJsonFields)) {
+    if (typeof text === "string" && text.length > 0) {
+      json = `${json.slice(0, -1)},${JSON.stringify(key)}:${text}}`;
+    }
+  }
+  return json;
+}
+
+/**
  * High-level client wrapping `smokeglass.wasm`.
  */
 export class SmokeglassWasm {
@@ -222,16 +238,21 @@ export class SmokeglassWasm {
       synthetic_rows: opts.rows ?? 5,
       seed: opts.seed ?? 42,
       strict: Boolean(opts.strict),
+      include_gate_snapshot: Boolean(opts.includeGateSnapshot),
+      context_cells: opts.contextCells ?? [],
     });
   }
 
   /**
    * Run the real Rust `AirlockGate` over an exact outbound payload string.
+   * Pass `opts.gateSnapshotJson` (a cached session gate from `profile(..., { includeGateSnapshot })`)
+   * to skip re-parsing, re-profiling, and re-indexing `tables` on every call.
    */
   inspectOutbound(tables, payload, opts = {}) {
-    return runWasmRpcSync(this.module, {
+    const request = {
       op: "inspect_outbound",
-      tables,
+      tables: opts.gateSnapshotJson ? [] : tables,
+      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
       payload,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
@@ -239,20 +260,33 @@ export class SmokeglassWasm {
       timestamp_utc: opts.timestampUtc ?? new Date().toISOString().replace(/\.\d+Z$/, "Z"),
       purpose: opts.purpose ?? "schema_prompt",
       provider: opts.provider ?? "browser-byok",
-    });
+    };
+    if (opts.gateSnapshotJson && Array.isArray(opts.flaggedHeaders)) {
+      request.flagged_headers = opts.flaggedHeaders;
+    }
+    return runWasmRpcSync(
+      this.module,
+      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
+    );
   }
 
   /**
    * Scrub a raw execution traceback/error using `smokeglass_core::scrub_traceback` + Airlock verify.
+   * Accepts the same `opts.gateSnapshotJson` session-gate fast path as `inspectOutbound`.
    */
   scrubTraceback(tables, rawStderr, opts = {}) {
-    return runWasmRpcSync(this.module, {
+    const request = {
       op: "scrub_traceback",
-      tables,
+      tables: opts.gateSnapshotJson ? [] : tables,
+      context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
       raw_stderr: rawStderr,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
-    });
+    };
+    return runWasmRpcSync(
+      this.module,
+      serializeRequest(request, { gate_snapshot: opts.gateSnapshotJson }),
+    );
   }
 
   /**
@@ -284,6 +318,7 @@ export class SmokeglassWasm {
       table_summaries: params.tableSummaries ?? [],
       outputs: params.outputs ?? [],
       html_report: params.htmlReport ?? null,
+      outputs_contain_private_cells: Boolean(params.outputsContainPrivateCells),
     });
     return {
       ...res,

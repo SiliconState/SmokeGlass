@@ -10,13 +10,14 @@ pub mod synth;
 pub mod zip_writer;
 
 pub use airlock::{
-    AirlockConfig, AirlockGate, EGRESS_LOG_SCHEMA, EgressLogRecord, EgressPurpose, EgressVerdict,
-    LeakMatch, MatchEncoding, scrub_traceback, sha256_hex,
+    AirlockConfig, AirlockGate, AirlockGateSnapshot, EGRESS_LOG_SCHEMA, EgressLogRecord,
+    EgressPurpose, EgressVerdict, LeakMatch, MatchEncoding, scrub_traceback, sha256_hex,
 };
 pub use profile::{
     ColumnProfile, ColumnType, ENVELOPE_SCHEMA, FrostedEnvelope, JoinHint, ProfileConfig,
     ProfileError, RawTable, TableProfile, WORKSPACE_ENVELOPE_SCHEMA, WorkspaceEnvelope,
-    allowed_category_set, infer_join_hints, parse_csv, parse_delimited, parse_tsv, profile_table,
+    allowed_category_set, infer_join_hints, looks_like_numeric_secret, looks_like_pii,
+    looks_like_prompt_injection, parse_csv, parse_delimited, parse_tsv, profile_table,
     render_envelope_json,
 };
 pub use report::{PrivacyReceipt, ReportConfig, render_html_report};

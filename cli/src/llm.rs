@@ -142,6 +142,12 @@ pub enum LlmError {
         leaks: Vec<LeakMatch>,
     },
     UserAborted,
+    /// DEF-03: the loaded tables have non-empty cells but ZERO indexed private tokens, so an
+    /// `Allow` verdict would be meaningless. Remote sends fail closed (loopback endpoints are
+    /// still permitted because bytes never leave the host).
+    AirlockUnprotected {
+        total_non_empty_cells: usize,
+    },
     Serialize(String),
     AuditLogIo {
         path: PathBuf,
@@ -179,6 +185,14 @@ impl fmt::Display for LlmError {
                 )
             }
             Self::UserAborted => write!(f, "outbound send cancelled by user during --inspect"),
+            Self::AirlockUnprotected {
+                total_non_empty_cells,
+            } => {
+                write!(
+                    f,
+                    "AIRLOCK NOT PROTECTED: 0 private tokens are guarded for {total_non_empty_cells} non-empty cell(s) (values are too short to index). Refusing to send to a remote endpoint; retry with --strict, use a loopback LLM endpoint, or keep the analysis offline"
+                )
+            }
             Self::Serialize(msg) => write!(f, "failed to serialize outbound request JSON: {msg}"),
             Self::AuditLogIo { path, source } => {
                 write!(
@@ -364,6 +378,23 @@ impl AirlockedTransport {
             }
         };
 
+        // 4b. Fail closed (DEF-03) when the gate guards zero tokens despite non-empty private
+        //     cells: an `Allow` verdict would carry no meaning, so never transmit remotely.
+        if self.gate.is_unprotected() && !is_loopback_endpoint(&self.config.endpoint_url) {
+            self.next_seq = candidate_seq;
+            let aborted_record = EgressLogRecord::aborted(
+                self.next_seq,
+                timestamp,
+                effective_purpose,
+                self.config.provider.as_str(),
+                &body_json,
+            );
+            append_egress_record(&self.config.egress_log_path, &aborted_record)?;
+            return Err(LlmError::AirlockUnprotected {
+                total_non_empty_cells: self.gate.total_non_empty_cells(),
+            });
+        }
+
         // 5. Optional interactive Airlock Byte Inspector confirmation (`--inspect`).
         if let Some(confirm) = confirm_before_send.as_mut() {
             let approved = confirm(&inspection)?;
@@ -487,11 +518,13 @@ Strict rules:\n\
         (InputFormat::Sqlite, Some(tbl)) => {
             format!("Input format: sqlite (table `{tbl}` via SMOKEGLASS_SQLITE_TABLE)")
         }
-        (InputFormat::Xlsx | InputFormat::Pdf, _) => {
-            "Input format: csv (locally extracted clean UTF-8 CSV copy at SMOKEGLASS_INPUT_PATH)"
+        (InputFormat::Sqlite, None) => {
+            "Input format: sqlite (single table database at SMOKEGLASS_INPUT_PATH)".to_owned()
+        }
+        (InputFormat::Csv | InputFormat::Tsv | InputFormat::Xlsx | InputFormat::Pdf, _) => {
+            "Input format: csv (normalized UTF-8 comma-delimited copy at SMOKEGLASS_INPUT_PATH whose header row matches the envelope column names exactly)"
                 .to_owned()
         }
-        _ => format!("Input format: {}", input_format.as_str()),
     };
 
     let user_prompt = format!(
