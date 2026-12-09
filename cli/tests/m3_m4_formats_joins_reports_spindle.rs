@@ -19,7 +19,8 @@ use smokeglass_cli::input::{InputFormat, load_local_table};
 use smokeglass_cli::llm::{LlmConfig, LlmProvider};
 use smokeglass_cli::pipeline::{PipelineConfig, run_blindfolded_pipeline};
 use smokeglass_cli::runner::RunnerConfig;
-use smokeglass_core::{AirlockConfig, ProfileConfig, ZipEntry, build_stored_zip};
+use smokeglass_cli::workspace::FrostOptions;
+use smokeglass_core::{ZipEntry, build_stored_zip};
 
 type MockServerHandle = (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>);
 
@@ -258,8 +259,7 @@ print(f"PDF_INVOICES={count} TOTAL={total:.2f}")
     let (endpoint, captured, handle) = spawn_mock_llm_server(vec![mock_script.to_owned()])?;
     let cfg = PipelineConfig {
         prompt: "Sum invoice amounts from local PDF".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 3,
         seed: 42,
         max_repairs: 2,

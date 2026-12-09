@@ -5,8 +5,8 @@
 //!    `smokeglass-workspace-envelope-v1` (multi-table join workspace) + `SyntheticTable`s
 //! 2. `AirlockedTransport` (Turn 1 schema prompt, logged in `egress.ndjson`)
 //! 3. `OfflineRunner` (network-disabled local Python/SQLite execution on real local files)
-//! 4. Closed-loop traceback scrubbing (`smokeglass_core::scrub_traceback`) + `AirlockGate`
-//!    re-verification for at most `MAX_REPAIR_TURNS` (2) bounded repair turns (`SG-002`).
+//! 4. At most `MAX_REPAIR_TURNS` (2) repair turns. They carry a structured failure description
+//!    (`smokeglass_core::describe_failure`), never error text, and pass `AirlockGate` (`SG-002`).
 //! 5. Optional post-run exports: self-contained offline HTML dashboards (`render_html_report`) and
 //!    `.spindle` workflow bundles (`build_spindle_bundle`).
 
@@ -16,20 +16,19 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use smokeglass_core::{
-    AirlockConfig, EGRESS_LOG_SCHEMA, EgressPurpose, FrostedEnvelope, PrivacyReceipt,
-    ProfileConfig, ReportConfig, SpindleBundleInput, SpindleError, SpindleOutputArtifact,
-    SpindleTableSummary, TableProfile, WorkspaceEnvelope, build_spindle_bundle,
-    generate_synthetic_table, parse_csv, parse_tsv, profile_table, render_html_report,
-    scrub_traceback,
+    EGRESS_LOG_SCHEMA, EgressPurpose, FrostedEnvelope, LabelBook, PrivacyReceipt, ReportConfig,
+    RunEnd, SpindleBundleInput, SpindleError, SpindleOutputArtifact, SpindleTableSummary,
+    TableProfile, WorkspaceEnvelope, build_spindle_bundle, describe_failure, parse_csv, parse_tsv,
+    prompts, render_html_report, scrub_traceback,
 };
 
-use crate::input::{LoadedTable, assign_sql_table_names, build_workspace_gate};
+use crate::input::{LoadedTable, assign_sql_table_names};
 use crate::llm::{
     AirlockedTransport, LlmConfig, LlmError, OutboundInspection, TransportOutcome,
-    build_analysis_prompts, build_repair_prompt, build_workspace_analysis_prompts,
-    extract_python_code,
+    build_analysis_prompts, build_workspace_analysis_prompts, extract_python_code,
 };
 use crate::runner::{ExecutionOutcome, OfflineRunner, RunnerConfig, RunnerError};
+use crate::workspace::{FrostOptions, Frosted};
 
 /// Hard cap on bounded error-repair turns (`docs/KICKOFF.md` #4).
 pub const MAX_REPAIR_TURNS: usize = 2;
@@ -38,8 +37,7 @@ pub const MAX_REPAIR_TURNS: usize = 2;
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
     pub prompt: String,
-    pub profile: ProfileConfig,
-    pub airlock: AirlockConfig,
+    pub frost: FrostOptions,
     pub synthetic_rows: usize,
     pub seed: u64,
     pub max_repairs: usize,
@@ -61,6 +59,10 @@ pub struct PipelineReport {
     pub workspace_envelope: Option<WorkspaceEnvelope>,
     /// Serialized JSON of the transmitted envelope (`FrostedEnvelope` or `WorkspaceEnvelope`).
     pub envelope_json: String,
+    /// The question as sent: private values replaced by stand-ins.
+    pub masked_prompt: String,
+    /// What the stand-ins mean. Local only.
+    pub labels: LabelBook,
     pub dry_run_inspection: Option<OutboundInspection>,
     pub turns_used: usize,
     pub repair_turns_used: usize,
@@ -141,103 +143,64 @@ where
         return Err(PipelineError::EmptyWorkspace);
     };
 
-    // 1. Local frosted profiling per table.
-    let mut profiles = Vec::with_capacity(tables.len());
-    let mut flagged_headers = Vec::new();
+    // 1. Profile locally, assign stand-ins, and index every private cell of ALL tables in one gate.
+    let mut frosted = Frosted::new(tables, &config.frost, LabelBook::default());
+    let masked_prompt = frosted.mask(tables, &config.prompt);
 
-    for tbl in tables {
-        let mut prof = profile_table(&tbl.table_name, &tbl.raw, &config.profile);
-        if tbl.format == crate::input::InputFormat::Pdf {
-            prof.extraction_confidence = Some("low_pdf_layout".to_owned());
-        }
-        if smokeglass_core::looks_like_prompt_injection(&tbl.table_name) {
-            flagged_headers.push(format!("filename::{}", tbl.table_name));
-        }
-        for hdr in prof.flagged_headers() {
-            if tables.len() > 1 {
-                flagged_headers.push(format!("{}::{}", tbl.table_name, hdr));
-            } else {
-                flagged_headers.push(hdr.to_owned());
-            }
-        }
-        profiles.push(prof);
-    }
-
-    // 2. Build unified AirlockGate across ALL private tables in the workspace.
-    let gate = build_workspace_gate(tables, &profiles, &config.airlock);
-
-    // 3. Type-system-blindfolded synthetic row generation + Turn-1 envelope assembly,
-    // re-rolling the seed up to 16 times if a random placeholder ever collides with a real cell.
-    let mut built_turn1 = None;
-    for attempt in 0..16u64 {
-        let attempt_base = config.seed.wrapping_add(attempt.wrapping_mul(104_729));
-        let mut synthetics = Vec::with_capacity(profiles.len());
-        let mut envelopes = Vec::with_capacity(profiles.len());
-        for (idx, prof) in profiles.iter().enumerate() {
-            let synth_seed = attempt_base.wrapping_add((idx as u64).wrapping_mul(1_000_003));
-            let synth = generate_synthetic_table(prof, config.synthetic_rows, synth_seed);
-            let env = FrostedEnvelope::from_profile(prof, &synth);
-            synthetics.push(synth);
-            envelopes.push(env);
-        }
-
-        let (workspace_envelope, envelope_json, system_prompt, user_prompt) = if tables.len() == 1 {
-            let primary_env = &envelopes[0];
-            let env_json = primary_env
-                .to_json_pretty()
-                .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
-            let (sandbox_format, sandbox_table) = primary.sandbox_format();
-            let (sys, usr) =
-                build_analysis_prompts(primary_env, sandbox_format, sandbox_table, &config.prompt)
-                    .map_err(PipelineError::Llm)?;
-            (None, env_json, sys, usr)
-        } else {
-            let ws_pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
-                profiles.iter().zip(synthetics.iter()).collect();
-            let ws = WorkspaceEnvelope::from_profiles(&ws_pairs);
-            let env_json = ws
-                .to_json_pretty()
-                .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
-            let sql_names = assign_sql_table_names(tables);
+    // 2. Type-system-blindfolded synthetic rows + Turn-1 envelope.
+    let envelope = frosted
+        .envelope(config.synthetic_rows, config.seed)
+        .map_err(|e| PipelineError::Llm(LlmError::Serialize(e.to_string())))?;
+    let sql_names = assign_sql_table_names(tables);
+    let (system_prompt, user_prompt) = match (&envelope.workspace, envelope.tables.first()) {
+        (Some(ws), _) => {
             let mappings: Vec<(String, String)> = tables
                 .iter()
-                .zip(sql_names)
-                .map(|(t, sql)| (t.table_name.clone(), sql))
+                .map(|t| t.table_name.clone())
+                .zip(sql_names.iter().cloned())
                 .collect();
-            let (sys, usr) = build_workspace_analysis_prompts(&ws, &mappings, &config.prompt)
-                .map_err(PipelineError::Llm)?;
-            (Some(ws), env_json, sys, usr)
-        };
-
-        let clean = matches!(
-            gate.inspect_outbound(&envelope_json),
-            smokeglass_core::EgressVerdict::Allow
-        );
-        built_turn1 = Some((
-            envelopes,
-            workspace_envelope,
-            envelope_json,
-            system_prompt,
-            user_prompt,
-        ));
-        if clean || config.synthetic_rows == 0 {
-            break;
+            build_workspace_analysis_prompts(ws, &mappings, &masked_prompt)
         }
+        (None, Some(table)) => {
+            let (sandbox_format, sandbox_table) = primary.sandbox_format();
+            build_analysis_prompts(table, sandbox_format, sandbox_table, &masked_prompt)
+        }
+        (None, None) => return Err(PipelineError::EmptyWorkspace),
     }
-
-    let Some((envelopes, workspace_envelope, envelope_json, system_prompt, user_prompt)) =
-        built_turn1
+    .map_err(PipelineError::Llm)?;
+    let schema_names = frosted.schema_names(&sql_names);
+    let Frosted {
+        profiles,
+        labels,
+        gate,
+        flagged,
+        ..
+    } = frosted;
+    let (Some(primary_profile), Some(primary_envelope)) =
+        (profiles.first().cloned(), envelope.tables.first().cloned())
     else {
         return Err(PipelineError::EmptyWorkspace);
     };
 
-    let mut transport = AirlockedTransport::new(config.llm.clone(), gate, flagged_headers)
-        .map_err(PipelineError::Llm)?;
+    // 3. Everything outbound goes through AirlockedTransport.
+    let mut transport =
+        AirlockedTransport::new(config.llm.clone(), gate, flagged).map_err(PipelineError::Llm)?;
+    let mut report = PipelineReport {
+        profile: primary_profile,
+        envelope: primary_envelope,
+        profiles,
+        workspace_envelope: envelope.workspace,
+        envelope_json: envelope.pretty_json,
+        masked_prompt,
+        labels,
+        dry_run_inspection: None,
+        turns_used: 0,
+        repair_turns_used: 0,
+        final_script: None,
+        execution: None,
+    };
 
-    let primary_profile = profiles[0].clone();
-    let primary_envelope = envelopes[0].clone();
-
-    // 4. Turn 1: send frosted schema + synthetic rows through AirlockedTransport.
+    // 4. Turn 1: send frosted schema + synthetic rows.
     let turn1 = transport
         .send_messages(
             EgressPurpose::SchemaPrompt,
@@ -250,60 +213,51 @@ where
 
     let mut script = match turn1 {
         TransportOutcome::DryRun(inspection) => {
-            return Ok(PipelineReport {
-                profile: primary_profile,
-                envelope: primary_envelope,
-                profiles,
-                workspace_envelope,
-                envelope_json,
-                dry_run_inspection: Some(inspection),
-                turns_used: 0,
-                repair_turns_used: 0,
-                final_script: None,
-                execution: None,
-            });
+            report.dry_run_inspection = Some(inspection);
+            return Ok(report);
         }
         TransportOutcome::Sent { assistant_text, .. } => extract_python_code(&assistant_text),
     };
 
-    // 5. Execute offline locally against the real private table(s) + bounded scrubbed repairs.
-    let runner = OfflineRunner::new(config.runner.clone());
+    // 5. Execute offline locally against the real private table(s) + bounded repairs.
+    let runner = OfflineRunner::new(config.runner.clone())
+        .with_labels(report.labels.clone(), schema_names.clone());
     let max_repairs = config.max_repairs.min(MAX_REPAIR_TURNS);
-    let mut repair_turns_used = 0usize;
 
     loop {
         let exec = runner
             .execute_workspace(&script, tables)
             .map_err(PipelineError::Runner)?;
+        report.turns_used = 1 + report.repair_turns_used;
 
         if exec.success {
-            return Ok(PipelineReport {
-                profile: primary_profile,
-                envelope: primary_envelope,
-                profiles,
-                workspace_envelope,
-                envelope_json,
-                dry_run_inspection: None,
-                turns_used: 1 + repair_turns_used,
-                repair_turns_used,
-                final_script: Some(script),
-                execution: Some(exec),
-            });
+            report.final_script = Some(script);
+            report.execution = Some(exec);
+            return Ok(report);
         }
-
-        // Scrub stderr BEFORE logging or forwarding to a repair turn (`SG-002`).
-        let scrubbed_tb = scrub_traceback(transport.gate(), &exec.stderr);
-
-        if repair_turns_used >= max_repairs {
+        if report.repair_turns_used >= max_repairs {
+            // Shown on this machine only, and still scrubbed because terminals get copied around.
             return Err(PipelineError::ExecutionFailedAfterRepairs {
-                attempts: 1 + repair_turns_used,
-                last_scrubbed_stderr: scrubbed_tb,
+                attempts: report.turns_used,
+                last_scrubbed_stderr: scrub_traceback(transport.gate(), &exec.stderr),
             });
         }
 
-        repair_turns_used += 1;
-        let repair_prompt =
-            build_repair_prompt(&config.prompt, &script, &scrubbed_tb, repair_turns_used);
+        // The script wrote the error text, so none of it is sent (`SG-002`).
+        let end = if exec.timed_out {
+            RunEnd::TimedOut
+        } else {
+            RunEnd::Failed
+        };
+        let failure = describe_failure(end, &exec.stderr, &script, &schema_names);
+        report.repair_turns_used += 1;
+        let repair_prompt = prompts::repair_user(
+            &report.masked_prompt,
+            "python",
+            &script,
+            &failure,
+            report.repair_turns_used,
+        );
 
         // `AirlockedTransport::send_messages` re-inspects the ENTIRE serialized repair JSON body
         // against `AirlockGate` and logs it to `egress.ndjson` before sending (`CLAUDE.md` #5).
@@ -322,18 +276,10 @@ where
                 script = extract_python_code(&assistant_text);
             }
             TransportOutcome::DryRun(inspection) => {
-                return Ok(PipelineReport {
-                    profile: primary_profile,
-                    envelope: primary_envelope,
-                    profiles,
-                    workspace_envelope,
-                    envelope_json,
-                    dry_run_inspection: Some(inspection),
-                    turns_used: 1 + repair_turns_used,
-                    repair_turns_used,
-                    final_script: Some(script),
-                    execution: Some(exec),
-                });
+                report.dry_run_inspection = Some(inspection);
+                report.final_script = Some(script);
+                report.execution = Some(exec);
+                return Ok(report);
             }
         }
     }
@@ -441,7 +387,6 @@ pub fn export_html_report_from_csv(
 /// truthfully when exported script outputs carry private cell values.
 pub fn export_pipeline_to_spindle(
     report: &PipelineReport,
-    prompt: &str,
     egress_log_path: &Path,
     html_report: Option<String>,
     out_spindle_path: &Path,
@@ -479,7 +424,7 @@ pub fn export_pipeline_to_spindle(
     let input = SpindleBundleInput {
         producer_version: producer_version.to_owned(),
         created_utc: now_utc_iso8601(),
-        prompt: prompt.to_owned(),
+        prompt: report.masked_prompt.clone(),
         envelope_json: report.envelope_json.clone(),
         script_name: "analysis.py".to_owned(),
         script_source,

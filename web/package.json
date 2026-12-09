@@ -2,11 +2,11 @@
   "name": "@siliconstate/smokeglass-web",
   "version": "0.1.0-alpha.0",
   "private": true,
-  "description": "Zero-server static browser workbench for smokeglass (Blindfolded Local AI) powered by Rust WASM and an offline SQL Web Worker.",
+  "description": "Zero-server static browser app for smokeglass (Blindfolded Local AI) powered by Rust WASM and an offline SQL Web Worker.",
   "type": "module",
   "license": "MIT",
   "scripts": {
     "build:wasm": "./build-wasm.sh",
-    "test": "node --check wasm-bridge.mjs && node --check sql-engine.mjs && node --check worker-lockdown.mjs && node --check offline-worker.mjs && node --check airlock-session.mjs && node --check airlock-client.mjs && node --check airlock-worker.mjs && node --check app.mjs && node --test tests/smokeglass.test.mjs"
+    "test": "node --check wasm-bridge.mjs && node --check sql-engine.mjs && node --check providers.mjs && node --check disguises.mjs && node --check page-text.mjs && node --check worker-lockdown.mjs && node --check offline-worker.mjs && node --check airlock-session.mjs && node --check airlock-client.mjs && node --check airlock-worker.mjs && node --check app.mjs && node --test tests/*.test.mjs"
   }
 }

@@ -1019,12 +1019,12 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "smokeglass-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
- "calamine",
  "lopdf",
  "rusqlite",
  "serde",
  "serde_json",
  "smokeglass-core",
+ "smokeglass-workbook",
  "tempfile",
  "ureq",
 ]
@@ -1044,6 +1044,15 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "serde",
  "serde_json",
+ "smokeglass-core",
+ "smokeglass-workbook",
+]
+
+[[package]]
+name = "smokeglass-workbook"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "calamine",
  "smokeglass-core",
 ]
 

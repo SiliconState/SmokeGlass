@@ -1,0 +1,21 @@
+[package]
+name = "smokeglass-workbook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories = ["parser-implementations"]
+readme = "../README.md"
+description = "Reads Excel and OpenDocument workbooks from memory into plain tables, for the smokeglass command line and browser app."
+
+[dependencies]
+calamine = "0.39"
+
+[dev-dependencies]
+smokeglass-core = { path = "../core", version = "0.1.0-alpha.0" }
+
+[lints]
+workspace = true

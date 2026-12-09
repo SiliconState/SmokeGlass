@@ -9,10 +9,12 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use calamine::{Data, ExcelDateTime, Reader, open_workbook_auto};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use smokeglass_core::{ProfileError, RawTable, parse_csv, parse_tsv};
+use smokeglass_core::{
+    ProfileError, RawTable, parse_csv, parse_tsv, private_title_text, write_csv,
+};
+use smokeglass_workbook::{Workbook, WorkbookError};
 
 use crate::pdf::{PdfError, extract_pdf_table_with_context};
 
@@ -164,7 +166,7 @@ pub fn sanitize_flagged_headers(tables: &mut [LoadedTable]) -> Vec<String> {
 }
 
 /// Build the unified `AirlockGate` for a loaded workspace: every real cell across ALL tables,
-/// plus any out-of-grid PDF context text, so nothing private from the source files can cross
+/// plus any text beside the tables (a PDF letterhead, a title above a sheet's header row), so nothing private from the source files can cross
 /// the Airlock even when it is not part of the extracted tables.
 #[must_use]
 pub fn build_workspace_gate(
@@ -183,6 +185,7 @@ pub fn build_workspace_gate(
             gate = gate.with_context_cells(
                 &format!("{}::context", t.table_name),
                 &t.context_cells,
+                &gate_pairs,
                 config,
             );
         }
@@ -293,11 +296,9 @@ pub fn list_sqlite_tables(path: &Path) -> Result<Vec<String>, InputError> {
 
 /// List worksheet names inside a local Excel/ODS workbook (`.xlsx`, `.xls`, `.xlsb`, `.ods`).
 pub fn list_xlsx_sheets(path: &Path) -> Result<Vec<String>, InputError> {
-    let workbook = open_workbook_auto(path).map_err(|e| InputError::Spreadsheet {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    Ok(workbook.sheet_names().to_vec())
+    let bytes = read_workbook_file(path)?;
+    let workbook = Workbook::open(&bytes).map_err(|e| spreadsheet_error(path, &e))?;
+    Ok(workbook.sheets().into_iter().map(|s| s.name).collect())
 }
 
 /// Create a standalone, WAL-free snapshot copy of a SQLite database at `dst` without modifying
@@ -320,12 +321,7 @@ pub fn snapshot_sqlite_readonly(src: &Path, dst: &Path) -> Result<(), InputError
 /// into the offline Python sandbox without leaking workbook/PDF metadata or requiring third-party
 /// Python libraries).
 pub fn write_table_as_csv(table: &RawTable, dst: &Path) -> Result<(), InputError> {
-    let mut out = String::new();
-    push_csv_row(&mut out, &table.headers);
-    for row in &table.rows {
-        push_csv_row(&mut out, row);
-    }
-    fs::write(dst, out).map_err(|source| InputError::Io {
+    fs::write(dst, write_csv(&table.headers, &table.rows)).map_err(|source| InputError::Io {
         path: dst.to_path_buf(),
         source,
     })
@@ -536,16 +532,28 @@ pub fn load_local_table(
     }
 }
 
+fn read_workbook_file(path: &Path) -> Result<Vec<u8>, InputError> {
+    fs::read(path).map_err(|source| InputError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn spreadsheet_error(path: &Path, error: &WorkbookError) -> InputError {
+    InputError::Spreadsheet {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    }
+}
+
 fn load_xlsx_sheet(
     path: &Path,
     basename: &str,
     requested_sheet: Option<&str>,
 ) -> Result<LoadedTable, InputError> {
-    let mut workbook = open_workbook_auto(path).map_err(|e| InputError::Spreadsheet {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    let available = workbook.sheet_names().to_vec();
+    let bytes = read_workbook_file(path)?;
+    let mut workbook = Workbook::open(&bytes).map_err(|e| spreadsheet_error(path, &e))?;
+    let available: Vec<String> = workbook.sheets().into_iter().map(|s| s.name).collect();
     if available.is_empty() {
         return Err(InputError::NoTablesFound {
             path: path.to_path_buf(),
@@ -578,28 +586,21 @@ fn load_xlsx_sheet(
         }
     };
 
-    let range = workbook
-        .worksheet_range(&selected)
-        .map_err(|e| InputError::Spreadsheet {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
-
-    let mut all_rows: Vec<Vec<String>> = Vec::new();
-    for row in range.rows() {
-        let converted: Vec<String> = row.iter().map(xlsx_cell_to_string).collect();
-        if converted.iter().all(|c| c.trim().is_empty()) {
-            continue;
+    let sheet = match workbook.read_sheet(&selected) {
+        Ok(sheet) => sheet,
+        Err(WorkbookError::EmptySheet) => {
+            return Err(InputError::Profile(ProfileError::EmptyInput));
         }
-        all_rows.push(converted);
-    }
-
-    let mut iter = all_rows.into_iter();
-    let Some(headers) = iter.next() else {
-        return Err(InputError::Profile(ProfileError::EmptyInput));
+        Err(e) => return Err(spreadsheet_error(path, &e)),
     };
-    let rows: Vec<Vec<String>> = iter.collect();
-    let raw = RawTable::from_parts(headers, rows).map_err(InputError::Profile)?;
+    // A title above the header row is not part of the table, but it stays guarded.
+    let context_cells: Vec<String> = sheet
+        .above
+        .iter()
+        .filter_map(|line| private_title_text(line))
+        .map(str::to_owned)
+        .collect();
+    let raw = RawTable::from_parts(sheet.headers, sheet.rows).map_err(InputError::Profile)?;
 
     Ok(LoadedTable {
         source_path: path.to_path_buf(),
@@ -607,65 +608,9 @@ fn load_xlsx_sheet(
         table_name: format!("{basename}::{selected}"),
         sqlite_table: Some(selected),
         raw,
-        context_cells: Vec::new(),
+        context_cells,
         sanitized_locally: false,
     })
-}
-
-fn xlsx_cell_to_string(cell: &Data) -> String {
-    match cell {
-        Data::Empty | Data::Error(_) => String::new(),
-        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
-        Data::Int(i) => i.to_string(),
-        Data::Float(f) => {
-            if f.is_finite() {
-                // Only convert to integer string within IEEE 754 exact integer range (< 2^53).
-                if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                    (*f as i64).to_string()
-                } else {
-                    f.to_string()
-                }
-            } else {
-                String::new()
-            }
-        }
-        Data::Bool(b) => b.to_string(),
-        Data::DateTime(dt) => format_excel_datetime(dt),
-    }
-}
-
-/// Convert a `calamine::ExcelDateTime` (handling BOTH 1900 and 1904 workbook epochs as well as
-/// fractional time components and durations, DEF-22) to ISO `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`,
-/// `YYYY-MM-DD HH:MM:SS`, or `HH:MM:SS`.
-fn format_excel_datetime(dt: &ExcelDateTime) -> String {
-    let serial = dt.as_f64();
-    if !serial.is_finite() || !(0.0..=2_958_465.999_999).contains(&serial) {
-        return String::new();
-    }
-    if dt.is_duration() {
-        let total_secs = (serial * 86_400.0).round().max(0.0) as u64;
-        let hours = total_secs / 3600;
-        let mins = (total_secs % 3600) / 60;
-        let secs = total_secs % 60;
-        return format!("{hours:02}:{mins:02}:{secs:02}");
-    }
-    let (year, month, day, hour, min, sec, milli) = dt.to_ymd_hms_milli();
-    // Time-only cells (serial < 1, e.g. a `13:45` time-of-day formatted cell) carry no date;
-    // Excel displays them without the fictitious `1899-12-31` / `1904-01-01` epoch date.
-    if serial < 1.0 {
-        return if sec == 0 && milli == 0 {
-            format!("{hour:02}:{min:02}")
-        } else {
-            format!("{hour:02}:{min:02}:{sec:02}")
-        };
-    }
-    if hour == 0 && min == 0 && sec == 0 && milli == 0 {
-        format!("{year:04}-{month:02}-{day:02}")
-    } else if sec == 0 && milli == 0 {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}")
-    } else {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
-    }
 }
 
 fn open_sqlite_readonly(path: &Path) -> Result<Connection, InputError> {
@@ -874,22 +819,6 @@ fn infer_sqlite_affinity(raw: &RawTable, col_idx: usize) -> &'static str {
     }
 }
 
-fn push_csv_row(out: &mut String, row: &[String]) {
-    for (idx, cell) in row.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        if cell.contains([',', '"', '\n', '\r']) {
-            out.push('"');
-            out.push_str(&cell.replace('"', "\"\""));
-            out.push('"');
-        } else {
-            out.push_str(cell);
-        }
-    }
-    out.push('\n');
-}
-
 fn sqlite_value_to_cell(val: ValueRef<'_>) -> String {
     match val {
         ValueRef::Null => String::new(),
@@ -1073,32 +1002,83 @@ mod tests {
     }
 
     #[test]
-    fn excel_serial_date_converts_accurately() {
-        use calamine::ExcelDateTimeType;
-
-        let d1900 = |v: f64| {
-            format_excel_datetime(&ExcelDateTime::new(v, ExcelDateTimeType::DateTime, false))
+    fn a_title_above_the_header_row_is_left_out_of_the_table_and_stays_guarded()
+    -> Result<(), String> {
+        let text = |r: &str, value: &str| {
+            format!(r#"<c r="{r}" t="inlineStr"><is><t>{value}</t></is></c>"#)
         };
-        let d1904 = |v: f64| {
-            format_excel_datetime(&ExcelDateTime::new(v, ExcelDateTimeType::DateTime, true))
+        let mut rows = format!(
+            r#"<row r="1">{}</row><row r="2">{}{}</row><row r="4">{}{}{}{}{}</row>"#,
+            text("A1", "Payroll, Hartwell Clinic"),
+            text("A2", "Period:"),
+            text("B2", "March 2026"),
+            text("A4", "employee"),
+            text("B4", "ward"),
+            text("C4", "grade"),
+            text("D4", "hours"),
+            text("E4", "pay"),
+        );
+        for (idx, name) in ["Ada Park", "Bo Lind", "Cara Diaz"].iter().enumerate() {
+            let r = idx + 5;
+            rows.push_str(&format!(
+                r#"<row r="{r}">{}{}{}<c r="D{r}"><v>160</v></c><c r="E{r}"><v>{}</v></c></row>"#,
+                text(&format!("A{r}"), name),
+                text(&format!("B{r}"), "North"),
+                text(&format!("C{r}"), "B"),
+                4100.5 + idx as f64,
+            ));
+        }
+        let sheet = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        let empty = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = tmp.path().join("payroll.xlsx");
+        fs::write(&path, build_minimal_xlsx_bytes(&sheet, empty)?).map_err(|e| e.to_string())?;
+
+        let loaded = load_local_table(&path, None, Some("Payroll")).map_err(|e| e.to_string())?;
+        assert_eq!(
+            loaded.raw.headers,
+            vec!["employee", "ward", "grade", "hours", "pay"]
+        );
+        assert_eq!(loaded.raw.rows.len(), 3);
+        assert_eq!(
+            loaded.raw.rows[0],
+            vec!["Ada Park", "North", "B", "160", "4100.5"]
+        );
+        // The clinic is private. The period is what a question about the sheet would say.
+        assert_eq!(loaded.context_cells, vec!["Payroll, Hartwell Clinic"]);
+
+        let profile = smokeglass_core::profile_table(
+            &loaded.table_name,
+            &loaded.raw,
+            &smokeglass_core::ProfileConfig::default(),
+        );
+        let gate = build_workspace_gate(
+            std::slice::from_ref(&loaded),
+            std::slice::from_ref(&profile),
+            &smokeglass_core::AirlockConfig::default(),
+        );
+        let blocked = |text: &str| {
+            matches!(
+                gate.inspect_outbound(text),
+                smokeglass_core::EgressVerdict::Block(_)
+            )
         };
+        assert!(blocked("Total pay at Payroll, Hartwell Clinic"));
+        assert!(!blocked("Total pay per ward in March 2026"));
 
-        assert_eq!(d1900(45351.0), "2024-02-29");
-        assert_eq!(d1900(25569.0), "1970-01-01");
-        assert_eq!(d1900(1.0), "1900-01-01");
-        assert_eq!(d1900(59.0), "1900-02-28");
-        assert_eq!(d1900(61.0), "1900-03-01");
-        assert_eq!(d1900(9_999_999.0), "");
+        // The other sheet has no cells at all.
+        assert!(matches!(
+            load_local_table(&path, None, Some("Departments")),
+            Err(InputError::Profile(ProfileError::EmptyInput))
+        ));
+        Ok(())
+    }
 
-        // DEF-22: 1904-epoch workbook adds 1462 days (serial 43867 -> 2024-02-07) and preserves times!
-        assert_eq!(d1904(43867.0), "2024-02-07");
-        assert_eq!(d1900(45943.5), "2025-10-13 12:00");
-        assert_eq!(d1900(45943.541), "2025-10-13 12:59:02");
-        // Time-only cells (serial < 1) render as times, not as a fictitious 1899/1904 date.
-        assert_eq!(d1900(0.5), "12:00");
-        assert_eq!(d1904(0.75), "18:00");
-        assert_eq!(d1900(49_525.0 / 86_400.0), "13:45:25");
-
+    #[test]
+    fn sql_table_names_keep_the_words_after_a_dot() {
         // DEF-24: Sheet/table names with dots after `::` (or versioned filenames) are not truncated at first dot!
         assert_eq!(derive_sql_table_name("book.xlsx::Q1.2026", 0), "q1_2026");
         assert_eq!(derive_sql_table_name("data.db::sales.v2", 1), "sales_v2");

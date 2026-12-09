@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+keywords.workspace = true
+categories = ["data-structures", "wasm"]
+readme = "../README.md"
 description = "Pure, I/O-free, wasm32-compatible local table profiler, synthetic row generator, and Airlock byte-leakage gate for smokeglass."
 
 [dependencies]

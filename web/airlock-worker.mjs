@@ -1,8 +1,8 @@
 /**
  * SmokeGlass Airlock Web Worker.
  *
- * Runs every `smokeglass.wasm` call (profiling, Airlock byte inspection, traceback scrubbing,
- * report and `.spindle` rendering) off the main thread, and keeps the session Airlock gate
+ * Runs every `smokeglass.wasm` call (reading workbooks, profiling, masking, Airlock byte inspection,
+ * error scrubbing, report and `.spindle` rendering) off the main thread, and keeps the session Airlock gate
  * (`airlock-session.mjs`) between calls so typing in the wire editor never freezes the page.
  *
  * Security invariants:
@@ -21,7 +21,10 @@ import { AirlockSession } from "./airlock-session.mjs";
 const SESSION_METHODS = new Set([
   "setTables",
   "parseTables",
+  "readWorkbook",
   "profile",
+  "mask",
+  "sqlPrompt",
   "inspect",
   "scrub",
   "renderReport",

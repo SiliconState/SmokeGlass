@@ -2,23 +2,26 @@
 //! zero-server static browser app (`web/`).
 //!
 //! Reads a single JSON request from `stdin`, executes pure `smokeglass-core` profiling,
-//! Airlock Byte Inspector verification, traceback scrubbing, self-contained HTML dashboard
-//! rendering, or `.spindle` bundle generation, and writes a JSON response to `stdout`.
+//! question masking, Airlock Byte Inspector verification, prompt building, self-contained HTML
+//! dashboard rendering, or `.spindle` bundle generation, or reads an Excel workbook with
+//! `smokeglass-workbook`, and writes a JSON response to `stdout`.
 //!
 //! Zero `unsafe`, zero `.unwrap()`, zero `.expect()`, zero `panic!()`, zero network capabilities.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use smokeglass_core::{
-    AirlockConfig, AirlockGate, AirlockGateSnapshot, ENVELOPE_SCHEMA, EgressLogRecord,
-    EgressPurpose, EgressVerdict, FrostedEnvelope, LeakMatch, PrivacyReceipt, ProfileConfig,
-    RawTable, ReportConfig, SpindleBundleInput, SpindleOutputArtifact, SpindleTableSummary,
-    TableProfile, WORKSPACE_ENVELOPE_SCHEMA, WorkspaceEnvelope, build_spindle_bundle,
-    generate_synthetic_table, looks_like_prompt_injection, parse_csv, parse_tsv, profile_table,
-    render_html_report, scrub_traceback, sha256_hex,
+    AirlockConfig, AirlockGate, AirlockGateSnapshot, CheckedEnvelope, EgressLogRecord,
+    EgressPurpose, EgressVerdict, LabelBook, LabelPolicy, LeakMatch, PrivacyReceipt, PrivateLabel,
+    ProfileConfig, RawTable, ReportConfig, SpindleBundleInput, SpindleOutputArtifact,
+    SpindleTableSummary, TableProfile, build_spindle_bundle, looks_like_prompt_injection,
+    parse_csv, parse_tsv, private_title_text, profile_workspace, prompts, render_html_report,
+    scrub_traceback, sha256_hex, write_csv,
 };
+use smokeglass_workbook::{Workbook, WorkbookError};
 
 #[derive(Debug, Deserialize)]
 struct TableInput {
@@ -37,6 +40,20 @@ struct SpindleOutputInput {
     name: String,
     mime_type: String,
     content_utf8: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlTableName {
+    name: String,
+    sql_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlRepair {
+    previous_sql: String,
+    /// The `shareable` text of an error from `web/sql-engine.mjs`, which never depends on a cell.
+    failure: String,
+    attempt: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +83,36 @@ enum RpcRequest {
         /// renamed by local sanitization); indexed into the gate, never profiled or sent.
         #[serde(default)]
         context_cells: Vec<String>,
+        /// Columns (`table.column`) whose real category labels the user chose to show.
+        #[serde(default)]
+        release_columns: Vec<String>,
+        /// Stand-ins handed out earlier in this session, so they keep their numbers.
+        #[serde(default)]
+        labels: LabelBook,
+    },
+    /// Replace private values in `texts` with stand-ins.
+    MaskText {
+        #[serde(default)]
+        tables: Vec<TableInput>,
+        #[serde(default)]
+        use_session_gate: bool,
+        #[serde(default)]
+        k_anonymity_threshold: Option<usize>,
+        #[serde(default)]
+        strict: Option<bool>,
+        #[serde(default)]
+        release_columns: Vec<String>,
+        #[serde(default)]
+        labels: LabelBook,
+        texts: Vec<String>,
+    },
+    /// Build the fixed prompts around an already masked question.
+    SqlPrompt {
+        question: String,
+        tables: Vec<SqlTableName>,
+        envelope_json: String,
+        #[serde(default)]
+        repair: Option<SqlRepair>,
     },
     InspectOutbound {
         #[serde(default)]
@@ -80,7 +127,13 @@ enum RpcRequest {
         flagged_headers: Option<Vec<String>>,
         #[serde(default)]
         context_cells: Vec<String>,
+        /// The exact bytes to be sent. All of them are hashed for the log.
         payload: String,
+        /// Model name at the start of a provider request. It comes from the settings, never from the
+        /// data, and is left out of the scan: a customer called Luna would otherwise block every
+        /// request to `gpt-6-luna`.
+        #[serde(default)]
+        model: Option<String>,
         #[serde(default)]
         k_anonymity_threshold: Option<usize>,
         #[serde(default)]
@@ -108,6 +161,11 @@ enum RpcRequest {
         k_anonymity_threshold: Option<usize>,
         #[serde(default)]
         strict: Option<bool>,
+    },
+    /// Read an Excel or OpenDocument workbook into one CSV text per visible sheet.
+    ReadWorkbook {
+        /// The bytes of the file in Base64.
+        bytes_base64: String,
     },
     RenderReport {
         csv: String,
@@ -154,20 +212,37 @@ struct ParsedTableDto {
 }
 
 #[derive(Debug, Serialize)]
-struct ProfileResponse {
+struct ProfileResponse<'a> {
     envelope_schema: String,
     envelope: serde_json::Value,
     envelope_json: String,
-    profiles: Vec<TableProfile>,
-    flagged_headers: Vec<String>,
+    profiles: &'a [TableProfile],
+    flagged_headers: &'a [String],
     indexed_token_count: usize,
     total_non_empty_cells: usize,
     /// `AirlockGate::is_unprotected`: private cells exist but none could be indexed (fail closed).
     unprotected: bool,
+    /// Columns with private values that are all too short to guard.
+    unguarded_columns: &'a [String],
+    /// Local only: what every stand-in stands for.
+    labels: &'a [PrivateLabel],
     self_check_verdict: String,
     self_check_leaks: Vec<LeakMatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_snapshot: Option<AirlockGateSnapshot>,
+}
+
+#[derive(Debug, Serialize)]
+struct MaskTextResponse {
+    texts: Vec<String>,
+    /// Local only: what every stand-in stands for.
+    labels: Vec<PrivateLabel>,
+}
+
+#[derive(Debug, Serialize)]
+struct SqlPromptResponse {
+    system: String,
+    user: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,6 +265,73 @@ struct ScrubTracebackResponse {
     verdict: String,
     leaks: Vec<LeakMatch>,
     indexed_token_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkbookSheetDto {
+    name: String,
+    /// The table of the sheet as CSV text, as the other requests take it.
+    csv: String,
+    row_count: usize,
+    /// Lines above the header row, such as a title, that are not part of the table.
+    title_lines: usize,
+    /// The private part of those lines. The host keeps it guarded as context cells.
+    context_cells: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ReadWorkbookResponse {
+    /// Why nothing was read: `not_a_workbook`, `password_protected` or `unreadable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<&'static str>,
+    /// Visible sheets with data, in tab order.
+    sheets: Vec<WorkbookSheetDto>,
+    /// True when `sheets` are hidden ones, because no visible sheet has data.
+    from_hidden: bool,
+    /// Hidden sheets that were not read.
+    hidden: Vec<String>,
+    /// Sheets that could not be read.
+    unreadable: Vec<String>,
+}
+
+fn read_workbook(bytes: &[u8]) -> ReadWorkbookResponse {
+    let mut workbook = match Workbook::open(bytes) {
+        Ok(workbook) => workbook,
+        Err(error) => {
+            return ReadWorkbookResponse {
+                problem: Some(match error {
+                    WorkbookError::NotAWorkbook => "not_a_workbook",
+                    WorkbookError::PasswordProtected => "password_protected",
+                    WorkbookError::Unreadable(_) | WorkbookError::EmptySheet => "unreadable",
+                }),
+                ..ReadWorkbookResponse::default()
+            };
+        }
+    };
+    let found = workbook.read_tables();
+    let sheets = found
+        .tables
+        .into_iter()
+        .map(|(name, table)| WorkbookSheetDto {
+            name,
+            csv: write_csv(&table.headers, &table.rows),
+            row_count: table.rows.len(),
+            title_lines: table.title_lines,
+            context_cells: table
+                .above
+                .iter()
+                .filter_map(|line| private_title_text(line))
+                .map(str::to_owned)
+                .collect(),
+        })
+        .collect();
+    ReadWorkbookResponse {
+        problem: None,
+        sheets,
+        from_hidden: found.from_hidden,
+        hidden: found.hidden,
+        unreadable: found.unreadable,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -220,45 +362,77 @@ fn parse_raw_tables(inputs: &[TableInput]) -> Result<Vec<(String, RawTable)>, St
     Ok(out)
 }
 
-fn build_profiles_and_gate(
-    parsed: &[(String, RawTable)],
-    k_threshold: usize,
+/// Settings that decide what is private.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Options {
+    k: usize,
     strict: bool,
-    context_cells: &[String],
-) -> (Vec<TableProfile>, Vec<String>, AirlockGate) {
-    let profile_cfg = ProfileConfig {
-        k_anonymity_threshold: k_threshold.max(1),
-        ..ProfileConfig::default()
-    };
-    let mut profiles = Vec::with_capacity(parsed.len());
-    let mut flagged_headers = Vec::new();
-    for (name, raw) in parsed {
-        let prof = profile_table(name, raw, &profile_cfg);
+    labels: LabelPolicy,
+}
+
+impl Options {
+    fn new(k: Option<usize>, strict: Option<bool>, release_columns: Vec<String>) -> Self {
+        Self {
+            k: k.unwrap_or(5).max(1),
+            strict: strict.unwrap_or(false),
+            labels: LabelPolicy { release_columns },
+        }
+    }
+
+    fn airlock(&self) -> AirlockConfig {
+        AirlockConfig {
+            min_token_len: if self.strict { 3 } else { 4 },
+        }
+    }
+
+    fn profile(&self, parsed: &[(String, RawTable)], book: &mut LabelBook) -> Vec<TableProfile> {
+        let named: Vec<(&str, &RawTable)> = parsed.iter().map(|(n, r)| (n.as_str(), r)).collect();
+        let config = ProfileConfig {
+            k_anonymity_threshold: self.k,
+            ..ProfileConfig::default()
+        };
+        profile_workspace(&named, &config, &self.labels, book)
+    }
+}
+
+fn pair_tables<'a>(
+    parsed: &'a [(String, RawTable)],
+    profiles: &'a [TableProfile],
+) -> Vec<(&'a RawTable, &'a TableProfile)> {
+    parsed.iter().map(|(_, raw)| raw).zip(profiles).collect()
+}
+
+fn flagged_names(parsed: &[(String, RawTable)], profiles: &[TableProfile]) -> Vec<String> {
+    let mut flagged = Vec::new();
+    for ((name, _), profile) in parsed.iter().zip(profiles) {
         if looks_like_prompt_injection(name) {
-            flagged_headers.push(format!("{name} (suspicious filename)"));
+            flagged.push(format!("{name} (suspicious filename)"));
         }
-        for hdr in prof.flagged_headers() {
-            if parsed.len() > 1 {
-                flagged_headers.push(format!("{name}::{hdr}"));
+        for header in profile.flagged_headers() {
+            flagged.push(if parsed.len() > 1 {
+                format!("{name}::{header}")
             } else {
-                flagged_headers.push(hdr.to_owned());
-            }
+                header.to_owned()
+            });
         }
-        profiles.push(prof);
     }
-    let pairs: Vec<(&RawTable, &TableProfile)> = parsed
-        .iter()
-        .zip(profiles.iter())
-        .map(|((_, raw), prof)| (raw, prof))
-        .collect();
-    let airlock_cfg = AirlockConfig {
-        min_token_len: if strict { 3 } else { 4 },
-    };
-    let mut gate = AirlockGate::from_tables(&pairs, &airlock_cfg);
-    if !context_cells.is_empty() {
-        gate = gate.with_context_cells("local_context", context_cells, &airlock_cfg);
-    }
-    (profiles, flagged_headers, gate)
+    flagged
+}
+
+fn build_gate(
+    parsed: &[(String, RawTable)],
+    profiles: &[TableProfile],
+    options: &Options,
+    context_cells: &[String],
+) -> AirlockGate {
+    let config = options.airlock();
+    let tables = pair_tables(parsed, profiles);
+    AirlockGate::from_tables(&tables, &config).with_context_cells(
+        "local_context",
+        context_cells,
+        &tables,
+        &config,
+    )
 }
 
 /// Resolve the Airlock gate for an inspection: the session snapshot when provided (fast path),
@@ -266,8 +440,7 @@ fn build_profiles_and_gate(
 fn resolve_gate(
     tables: &[TableInput],
     gate_snapshot: Option<AirlockGateSnapshot>,
-    k_threshold: usize,
-    strict: bool,
+    options: &Options,
     context_cells: &[String],
 ) -> Result<(Vec<String>, AirlockGate), String> {
     if let Some(snapshot) = gate_snapshot {
@@ -275,28 +448,43 @@ fn resolve_gate(
         return Ok((Vec::new(), gate));
     }
     let parsed = parse_raw_tables(tables)?;
-    let (_, flagged_headers, gate) =
-        build_profiles_and_gate(&parsed, k_threshold, strict, context_cells);
-    Ok((flagged_headers, gate))
+    let profiles = options.profile(&parsed, &mut LabelBook::default());
+    let gate = build_gate(&parsed, &profiles, options, context_cells);
+    Ok((flagged_names(&parsed, &profiles), gate))
+}
+
+/// `payload` with the value of a leading `"model"` field removed. Anything else is scanned whole.
+fn without_model<'a>(payload: &'a str, model: Option<&str>) -> Cow<'a, str> {
+    let rest = model
+        .and_then(|m| serde_json::to_string(m).ok())
+        .and_then(|m| payload.strip_prefix(&format!("{{\"model\":{m},")));
+    match rest {
+        Some(rest) => Cow::Owned(format!("{{\"model\":\"\",{rest}")),
+        None => Cow::Borrowed(payload),
+    }
 }
 
 #[derive(Default)]
 struct WorkerGate(Option<RetainedAirlock>);
 
 struct RetainedAirlock {
-    k: usize,
-    strict: bool,
+    options: Options,
     flagged_headers: Vec<String>,
     gate: AirlockGate,
+    /// Kept for masking. WASM memory never shrinks below the peak of the gate build, which already
+    /// holds these, so dropping them would save nothing.
+    parsed: Vec<(String, RawTable)>,
+    profiles: Vec<TableProfile>,
 }
 
 impl WorkerGate {
+    /// The retained gate, if it was built with the same `k` and `strict`.
     fn get(&self, k: usize, strict: bool) -> Result<&RetainedAirlock, &'static str> {
         let retained = self
             .0
             .as_ref()
             .ok_or("no Airlock gate retained in this WASM instance")?;
-        if (retained.k, retained.strict) != (k, strict) {
+        if (retained.options.k, retained.options.strict) != (k, strict) {
             return Err("retained Airlock gate options do not match request");
         }
         Ok(retained)
@@ -343,6 +531,8 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             include_gate_snapshot,
             retain_session_gate,
             context_cells,
+            release_columns,
+            mut labels,
         } => {
             if retain_session_gate {
                 // A failed replacement must not leave a previously guarded table set active.
@@ -357,90 +547,122 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 Ok(p) => p,
                 Err(msg) => return err_json(&msg),
             };
-            let k = k_anonymity_threshold.unwrap_or(5).max(1);
-            let rows = synthetic_rows.unwrap_or(5);
-            let base_seed = seed.unwrap_or(42);
-            let strict_mode = strict.unwrap_or(false);
+            let options = Options::new(k_anonymity_threshold, strict, release_columns);
+            let profiles = options.profile(&parsed, &mut labels);
+            let flagged_headers = flagged_names(&parsed, &profiles);
+            let gate = build_gate(&parsed, &profiles, &options, &context_cells);
 
-            let (profiles, flagged_headers, gate) =
-                build_profiles_and_gate(&parsed, k, strict_mode, &context_cells);
-
-            // DEF-02: Re-roll synthetic seed up to 16 times if a random placeholder ever collides
-            // with an indexed real cell (synth still reads ONLY `&TableProfile`).
-            let mut chosen = None;
-            for attempt in 0..16u64 {
-                let attempt_base = base_seed.wrapping_add(attempt.wrapping_mul(104_729));
-                let mut synthetics = Vec::with_capacity(profiles.len());
-                for (idx, prof) in profiles.iter().enumerate() {
-                    let s = attempt_base.wrapping_add((idx as u64).wrapping_mul(1_000_003));
-                    synthetics.push(generate_synthetic_table(prof, rows, s));
-                }
-
-                let (schema, val, pretty) = if profiles.len() == 1 {
-                    let env = FrostedEnvelope::from_profile(&profiles[0], &synthetics[0]);
-                    let pretty = match env.to_json_pretty() {
-                        Ok(s) => s,
-                        Err(e) => return err_json(&format!("serialize envelope: {e}")),
-                    };
-                    let val = match serde_json::to_value(&env) {
-                        Ok(v) => v,
-                        Err(e) => return err_json(&format!("value envelope: {e}")),
-                    };
-                    (ENVELOPE_SCHEMA.to_owned(), val, pretty)
-                } else {
-                    let pairs: Vec<(&TableProfile, &smokeglass_core::SyntheticTable)> =
-                        profiles.iter().zip(synthetics.iter()).collect();
-                    let ws = WorkspaceEnvelope::from_profiles(&pairs);
-                    let pretty = match ws.to_json_pretty() {
-                        Ok(s) => s,
-                        Err(e) => return err_json(&format!("serialize workspace envelope: {e}")),
-                    };
-                    let val = match serde_json::to_value(&ws) {
-                        Ok(v) => v,
-                        Err(e) => return err_json(&format!("value workspace envelope: {e}")),
-                    };
-                    (WORKSPACE_ENVELOPE_SCHEMA.to_owned(), val, pretty)
-                };
-
-                let verdict = gate.inspect_outbound(&pretty);
-                let is_allow = matches!(verdict, EgressVerdict::Allow);
-                chosen = Some((schema, val, pretty, verdict));
-                if is_allow || rows == 0 {
-                    break;
-                }
-            }
-
-            let Some((envelope_schema, envelope_val, envelope_json, self_verdict)) = chosen else {
-                return err_json("failed to build frosted envelope");
+            let built = match CheckedEnvelope::build(
+                &profiles,
+                &gate,
+                synthetic_rows.unwrap_or(5),
+                seed.unwrap_or(42),
+            ) {
+                Ok(built) => built,
+                Err(e) => return err_json(&format!("serialize envelope: {e}")),
             };
-
-            let (self_check_verdict, self_check_leaks) = match self_verdict {
+            let envelope = match &built.workspace {
+                Some(workspace) => serde_json::to_value(workspace),
+                None => serde_json::to_value(built.tables.first()),
+            };
+            let envelope = match envelope {
+                Ok(value) => value,
+                Err(e) => return err_json(&format!("serialize envelope: {e}")),
+            };
+            let envelope_schema = built.schema().to_owned();
+            let (self_check_verdict, self_check_leaks) = match built.verdict {
                 EgressVerdict::Allow => ("allow".to_owned(), Vec::new()),
                 EgressVerdict::Block(leaks) => ("block".to_owned(), leaks),
             };
 
             let response = ok_json(ProfileResponse {
                 envelope_schema,
-                envelope: envelope_val,
-                envelope_json,
-                profiles,
-                flagged_headers: flagged_headers.clone(),
+                envelope,
+                envelope_json: built.pretty_json,
+                profiles: &profiles,
+                flagged_headers: &flagged_headers,
                 indexed_token_count: gate.indexed_token_count(),
                 total_non_empty_cells: gate.total_non_empty_cells(),
                 unprotected: gate.is_unprotected(),
+                unguarded_columns: gate.unguarded_columns(),
+                labels: labels.labels(),
                 self_check_verdict,
                 self_check_leaks,
                 gate_snapshot: include_gate_snapshot.then(|| gate.to_snapshot()),
             });
             if retain_session_gate {
                 worker_gate.0 = Some(RetainedAirlock {
-                    k,
-                    strict: strict_mode,
+                    options,
                     flagged_headers,
                     gate,
+                    parsed,
+                    profiles,
                 });
             }
             response
+        }
+        RpcRequest::MaskText {
+            tables,
+            use_session_gate,
+            k_anonymity_threshold,
+            strict,
+            release_columns,
+            mut labels,
+            texts,
+        } => {
+            let options = Options::new(k_anonymity_threshold, strict, release_columns);
+            let owned;
+            let (parsed, profiles) = if use_session_gate {
+                match worker_gate.get(options.k, options.strict) {
+                    Ok(r) if r.options == options => (&r.parsed, &r.profiles),
+                    Ok(_) => return err_json("retained Airlock gate options do not match request"),
+                    Err(msg) => return err_json(msg),
+                }
+            } else {
+                let parsed = match parse_raw_tables(&tables) {
+                    Ok(p) => p,
+                    Err(msg) => return err_json(&msg),
+                };
+                let profiles = options.profile(&parsed, &mut labels);
+                owned = (parsed, profiles);
+                (&owned.0, &owned.1)
+            };
+            let pairs = pair_tables(parsed, profiles);
+            let config = options.airlock();
+            let texts = texts
+                .iter()
+                .map(|text| labels.mask_text(text, &pairs, &config))
+                .collect();
+            ok_json(MaskTextResponse {
+                texts,
+                labels: labels.labels().to_vec(),
+            })
+        }
+        RpcRequest::SqlPrompt {
+            question,
+            tables,
+            envelope_json,
+            repair,
+        } => {
+            let mapping: Vec<String> = tables
+                .iter()
+                .map(|t| format!("- `{}` -> SQL table `{}`", t.name, t.sql_name))
+                .collect();
+            let mut user = prompts::sql_user(question.trim(), &mapping.join("\n"), &envelope_json);
+            if let Some(repair) = repair {
+                user.push_str("\n\n");
+                user.push_str(&prompts::repair_user(
+                    question.trim(),
+                    "sql",
+                    &repair.previous_sql,
+                    &repair.failure,
+                    repair.attempt,
+                ));
+            }
+            ok_json(SqlPromptResponse {
+                system: prompts::sql_system(),
+                user,
+            })
         }
         RpcRequest::InspectOutbound {
             tables,
@@ -449,6 +671,7 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             flagged_headers: session_flagged_headers,
             context_cells,
             payload,
+            model,
             k_anonymity_threshold,
             strict,
             seq,
@@ -456,17 +679,16 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             purpose,
             provider,
         } => {
-            let k = k_anonymity_threshold.unwrap_or(5).max(1);
-            let strict = strict.unwrap_or(false);
+            let options = Options::new(k_anonymity_threshold, strict, Vec::new());
             let owned;
             let (flagged_headers, gate) = if use_session_gate {
-                match worker_gate.get(k, strict) {
+                match worker_gate.get(options.k, options.strict) {
                     Ok(retained) => (retained.flagged_headers.clone(), &retained.gate),
                     Err(msg) => return err_json(msg),
                 }
             } else {
                 let (computed_flags, resolved) =
-                    match resolve_gate(&tables, gate_snapshot, k, strict, &context_cells) {
+                    match resolve_gate(&tables, gate_snapshot, &options, &context_cells) {
                         Ok(g) => g,
                         Err(msg) => return err_json(&msg),
                     };
@@ -474,7 +696,7 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 (session_flagged_headers.unwrap_or(computed_flags), &owned)
             };
 
-            let verdict_enum = gate.inspect_outbound(&payload);
+            let verdict_enum = gate.inspect_outbound(&without_model(&payload, model.as_deref()));
             let record = EgressLogRecord::from_verdict(
                 seq.unwrap_or(1),
                 timestamp_utc.unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned()),
@@ -509,16 +731,15 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             k_anonymity_threshold,
             strict,
         } => {
-            let k = k_anonymity_threshold.unwrap_or(5).max(1);
-            let strict = strict.unwrap_or(false);
+            let options = Options::new(k_anonymity_threshold, strict, Vec::new());
             let owned;
             let gate = if use_session_gate {
-                match worker_gate.get(k, strict) {
+                match worker_gate.get(options.k, options.strict) {
                     Ok(retained) => &retained.gate,
                     Err(msg) => return err_json(msg),
                 }
             } else {
-                owned = match resolve_gate(&tables, gate_snapshot, k, strict, &context_cells) {
+                owned = match resolve_gate(&tables, gate_snapshot, &options, &context_cells) {
                     Ok((_, gate)) => gate,
                     Err(msg) => return err_json(&msg),
                 };
@@ -537,6 +758,10 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 indexed_token_count: gate.indexed_token_count(),
             })
         }
+        RpcRequest::ReadWorkbook { bytes_base64 } => match base64_decode(&bytes_base64) {
+            Ok(bytes) => ok_json(read_workbook(&bytes)),
+            Err(msg) => err_json(msg),
+        },
         RpcRequest::RenderReport {
             csv,
             title,
@@ -655,6 +880,31 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return Err("invalid Base64 in request"),
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 fn main() {
     let mut input = String::new();
     let response = match io::stdin().read_to_string(&mut input) {
@@ -711,6 +961,19 @@ C-006,SecretLab,987654.25,vip@stealth.test
         assert_eq!(leak_resp["ok"], true);
         assert_eq!(leak_resp["result"]["verdict"], "block");
 
+        for (model, verdict) in [("vip@stealth.test", "allow"), ("other", "block")] {
+            let req = serde_json::json!({
+                "op": "inspect_outbound",
+                "tables": [{"name": "ledger.csv", "format": "csv", "content": csv}],
+                "payload": "{\"model\":\"vip@stealth.test\",\"messages\":[]}",
+                "model": model
+            })
+            .to_string();
+            let resp: serde_json::Value =
+                serde_json::from_str(&handle_request(&req)).map_err(|e| e.to_string())?;
+            assert_eq!(resp["result"]["verdict"], verdict, "{model}");
+        }
+
         let scrub_req = serde_json::json!({
             "op": "scrub_traceback",
             "tables": [{"name": "ledger.csv", "format": "csv", "content": csv}],
@@ -726,6 +989,40 @@ C-006,SecretLab,987654.25,vip@stealth.test
             .ok_or("missing scrubbed")?;
         assert!(!scrubbed.contains("vip@stealth.test"));
         assert!(!scrubbed.contains("SecretLab"));
+
+        let mask_req = serde_json::json!({
+            "op": "mask_text",
+            "tables": [{"name": "ledger.csv", "format": "csv", "content": csv}],
+            "texts": ["How much did vip@stealth.test pay?", "Total by region"]
+        })
+        .to_string();
+        let masked: serde_json::Value =
+            serde_json::from_str(&handle_request(&mask_req)).map_err(|e| e.to_string())?;
+        let question = masked["result"]["texts"][0].as_str().ok_or("no text")?;
+        assert_eq!(question, "How much did SG_EMAIL_1 pay?");
+        assert_eq!(masked["result"]["texts"][1], "Total by region");
+        assert_eq!(masked["result"]["labels"][0]["value"], "vip@stealth.test");
+
+        let prompt_req = serde_json::json!({
+            "op": "sql_prompt",
+            "question": question,
+            "tables": [{"name": "ledger.csv", "sql_name": "ledger"}],
+            "envelope_json": env_json,
+            "repair": {"previous_sql": "SELECT x", "failure": "no such column \"x\"", "attempt": 1}
+        })
+        .to_string();
+        let prompt: serde_json::Value =
+            serde_json::from_str(&handle_request(&prompt_req)).map_err(|e| e.to_string())?;
+        let user = prompt["result"]["user"].as_str().ok_or("no user prompt")?;
+        for part in [
+            "SG_EMAIL_1",
+            "`ledger`",
+            env_json,
+            "SELECT x",
+            "no such column",
+        ] {
+            assert!(user.contains(part), "missing {part}: {user}");
+        }
 
         let report_req = serde_json::json!({
             "op": "render_report",
@@ -767,5 +1064,184 @@ C-006,SecretLab,987654.25,vip@stealth.test
         );
 
         Ok(())
+    }
+
+    /// A workbook with a title above the table of its first sheet, and a hidden second sheet.
+    fn sample_xlsx() -> Result<Vec<u8>, String> {
+        use smokeglass_core::{ZipEntry, build_stored_zip};
+
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let cell = |column: char, row: usize, text: &str| {
+            format!(r#"<c r="{column}{row}" t="inlineStr"><is><t>{text}</t></is></c>"#)
+        };
+        let mut rows = format!(
+            r#"<row r="1">{}</row><row r="3">{}{}{}</row>"#,
+            cell('A', 1, "Payroll, Hartwell Clinic"),
+            cell('A', 3, "employee"),
+            cell('B', 3, "ward"),
+            cell('C', 3, "pay; gross"),
+        );
+        let staff = [
+            "Ada Park",
+            "Bo Lind",
+            "Cara Diaz",
+            "Dev Rao",
+            "Eli Stone",
+            "Fay Wong",
+        ];
+        for (idx, name) in staff.iter().enumerate() {
+            let row = idx + 4;
+            rows.push_str(&format!(
+                r#"<row r="{row}">{}{}<c r="C{row}"><v>{}</v></c></row>"#,
+                cell('A', row, name),
+                cell('B', row, "North"),
+                4100.5 + idx as f64 * 111.0,
+            ));
+        }
+        let sheet = |rows: &str| {
+            format!(r#"<worksheet xmlns="{MAIN}"><sheetData>{rows}</sheetData></worksheet>"#)
+        };
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#.to_owned(),
+            ),
+            (
+                "_rels/.rels",
+                format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ),
+            (
+                "xl/workbook.xml",
+                format!(r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><sheets><sheet name="Payroll" sheetId="1" r:id="rId1"/><sheet name="Lookups" sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>"#),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{REL}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#),
+            ),
+            ("xl/worksheets/sheet1.xml", sheet(&rows)),
+            (
+                "xl/worksheets/sheet2.xml",
+                sheet(&format!(
+                    r#"<row r="1">{}</row><row r="2">{}</row>"#,
+                    cell('A', 1, "code"),
+                    cell('A', 2, "Senior")
+                )),
+            ),
+        ];
+        let entries: Vec<ZipEntry<'_>> = parts
+            .iter()
+            .map(|(path, data)| ZipEntry {
+                path: (*path).to_owned(),
+                data: data.as_bytes(),
+            })
+            .collect();
+        build_stored_zip(&entries).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_workbook_becomes_csv_text_and_its_title_stays_guarded() -> Result<(), String> {
+        let request = serde_json::json!({
+            "op": "read_workbook",
+            "bytes_base64": base64_encode(&sample_xlsx()?),
+        })
+        .to_string();
+        let response: serde_json::Value =
+            serde_json::from_str(&handle_request(&request)).map_err(|e| e.to_string())?;
+        assert_eq!(response["ok"], true, "{response}");
+        let book = &response["result"];
+        assert!(book.get("problem").is_none());
+        assert_eq!(book["from_hidden"], false);
+        assert_eq!(book["hidden"], serde_json::json!(["Lookups"]));
+        assert_eq!(book["sheets"].as_array().map(Vec::len), Some(1));
+
+        let sheet = &book["sheets"][0];
+        assert_eq!(sheet["name"], "Payroll");
+        assert_eq!(sheet["row_count"], 6);
+        assert_eq!(sheet["title_lines"], 1);
+        assert_eq!(
+            sheet["context_cells"],
+            serde_json::json!(["Payroll, Hartwell Clinic"])
+        );
+        let csv = sheet["csv"].as_str().ok_or("missing csv")?;
+        // The header with a semicolon is quoted, so the text is read back with the comma.
+        assert!(
+            csv.starts_with("employee,ward,\"pay; gross\"\nAda Park,North,4100.5\n"),
+            "{csv}"
+        );
+
+        // The text goes on like any CSV file, and the title is guarded beside it.
+        let tables =
+            serde_json::json!([{ "name": "payroll.xlsx", "format": "csv", "content": csv }]);
+        let parsed: serde_json::Value = serde_json::from_str(&handle_request(
+            &serde_json::json!({ "op": "parse_tables", "tables": tables }).to_string(),
+        ))
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            parsed["result"]["tables"][0]["headers"],
+            serde_json::json!(["employee", "ward", "pay; gross"])
+        );
+        assert_eq!(
+            parsed["result"]["tables"][0]["rows"]
+                .as_array()
+                .map(Vec::len),
+            Some(6)
+        );
+        for (payload, verdict) in [
+            ("Average pay per ward at Payroll, Hartwell Clinic", "block"),
+            ("How much does Ada Park earn?", "block"),
+            ("Average pay per ward", "allow"),
+        ] {
+            let inspected: serde_json::Value = serde_json::from_str(&handle_request(
+                &serde_json::json!({
+                    "op": "inspect_outbound",
+                    "tables": tables,
+                    "context_cells": sheet["context_cells"],
+                    "payload": payload,
+                })
+                .to_string(),
+            ))
+            .map_err(|e| e.to_string())?;
+            assert_eq!(inspected["result"]["verdict"], verdict, "{payload}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_not_a_readable_workbook_is_reported_not_guessed() -> Result<(), String> {
+        let problem_of = |bytes: &[u8]| -> Result<serde_json::Value, String> {
+            let request = serde_json::json!({
+                "op": "read_workbook",
+                "bytes_base64": base64_encode(bytes),
+            })
+            .to_string();
+            let response: serde_json::Value =
+                serde_json::from_str(&handle_request(&request)).map_err(|e| e.to_string())?;
+            assert_eq!(response["result"]["sheets"], serde_json::json!([]));
+            Ok(response["result"]["problem"].clone())
+        };
+        assert_eq!(problem_of(b"name,amount\nAda,12\n")?, "not_a_workbook");
+        assert_eq!(problem_of(b"")?, "not_a_workbook");
+        assert_eq!(problem_of(b"PK\x03\x04 cut short")?, "unreadable");
+
+        let bad: serde_json::Value = serde_json::from_str(&handle_request(
+            &serde_json::json!({ "op": "read_workbook", "bytes_base64": "not base64!" })
+                .to_string(),
+        ))
+        .map_err(|e| e.to_string())?;
+        assert_eq!(bad["ok"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn base64_reads_back_what_was_written() {
+        for len in 0..40usize {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let encoded = base64_encode(&bytes);
+            assert_eq!(base64_decode(&encoded), Ok(bytes.clone()));
+            // Padding is optional.
+            assert_eq!(base64_decode(encoded.trim_end_matches('=')), Ok(bytes));
+        }
+        assert!(base64_decode("AAA*").is_err());
     }
 }

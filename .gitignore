@@ -17,3 +17,7 @@ egress.ndjson
 # pathspec excludes the directory and errors if that explicit path is ignored.
 !/.dext/
 /.dext/*
+
+# Python bytecode written when the sandbox launcher is run during tests.
+__pycache__/
+*.pyc

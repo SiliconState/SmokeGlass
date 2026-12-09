@@ -9,6 +9,7 @@
  *   - fd_read, fd_write (in-memory stdio buffers only)
  *   - proc_exit
  *   - clock_time_get, sched_yield (emitted by Rust std >= 1.100 on wasm32-wasip1)
+ *   - random_get (seeds for the hash maps of the workbook reader)
  * It has NO filesystem or network imports.
  */
 
@@ -153,6 +154,20 @@ function createWasmRpc(wasmModule, persistent) {
     sched_yield() {
       return 0;
     },
+    random_get(bufPtr, bufLen) {
+      const target = new Uint8Array(memory.buffer, bufPtr, bufLen);
+      // `getRandomValues` takes at most 65,536 bytes and refuses a view of shared memory.
+      for (let offset = 0; offset < bufLen; offset += 65536) {
+        const chunk = new Uint8Array(Math.min(65536, bufLen - offset));
+        if (globalThis.crypto?.getRandomValues) {
+          globalThis.crypto.getRandomValues(chunk);
+        } else {
+          for (let i = 0; i < chunk.length; i++) chunk[i] = Math.floor(Math.random() * 256);
+        }
+        target.set(chunk, offset);
+      }
+      return 0;
+    },
   };
 
   const instance = new WebAssembly.Instance(wasmModule, {
@@ -249,6 +264,19 @@ export class SmokeglassWasm {
   }
 
   /**
+   * Read an Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) or OpenDocument (`.ods`) workbook. Every
+   * visible sheet with data comes back as CSV text for the other calls.
+   * @param {Uint8Array | ArrayBuffer} bytes the file
+   * @returns {{ problem?: "not_a_workbook" | "password_protected" | "unreadable",
+   *   sheets: Array<{ name: string, csv: string, row_count: number, title_lines: number, context_cells: string[] }>,
+   *   from_hidden: boolean, hidden: string[], unreadable: string[] }}
+   */
+  readWorkbook(bytes) {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return runWasmRpcSync(this.module, { op: "read_workbook", bytes_base64: encodeBase64(view) });
+  }
+
+  /**
    * Profile one or more CSV/TSV tables into a frosted envelope + synthetic rows + self-check.
    */
   profile(tables, opts = {}) {
@@ -261,9 +289,49 @@ export class SmokeglassWasm {
       strict: Boolean(opts.strict),
       include_gate_snapshot: Boolean(opts.includeGateSnapshot),
       context_cells: opts.contextCells ?? [],
+      release_columns: opts.releaseColumns ?? [],
+      labels: { labels: opts.labels ?? [] },
     };
     if (opts.gateRpc) return opts.gateRpc.run({ ...request, retain_session_gate: true });
     return runWasmRpcSync(this.module, request);
+  }
+
+  /**
+   * Replace private values in `texts` with stand-ins such as `SG_FULL_NAME_1`. Returns the new texts
+   * and the complete local label list, which must be passed as `opts.labels` to the next call.
+   * @param {Array<{name: string, format?: string, content: string}>} tables
+   * @param {string[]} texts
+   */
+  maskText(tables, texts, opts = {}) {
+    const request = {
+      op: "mask_text",
+      tables: opts.gateRpc ? [] : tables,
+      k_anonymity_threshold: opts.k ?? 5,
+      strict: Boolean(opts.strict),
+      release_columns: opts.releaseColumns ?? [],
+      labels: { labels: opts.labels ?? [] },
+      texts,
+    };
+    if (opts.gateRpc) return opts.gateRpc.run({ ...request, use_session_gate: true });
+    return runWasmRpcSync(this.module, request);
+  }
+
+  /**
+   * Build the system and user prompt around an already masked question.
+   * @param {{ question: string, tables: Array<{ name: string, sqlName: string }>, envelopeJson: string,
+   *   repair?: { previousSql: string, failure: string, attempt: number } }} params
+   * @returns {{ system: string, user: string }}
+   */
+  sqlPrompt({ question, tables, envelopeJson, repair }) {
+    return runWasmRpcSync(this.module, {
+      op: "sql_prompt",
+      question,
+      tables: tables.map((t) => ({ name: t.name, sql_name: t.sqlName })),
+      envelope_json: envelopeJson,
+      repair: repair
+        ? { previous_sql: repair.previousSql, failure: repair.failure, attempt: repair.attempt }
+        : null,
+    });
   }
 
   /**
@@ -277,6 +345,7 @@ export class SmokeglassWasm {
       tables: opts.gateSnapshotJson ? [] : tables,
       context_cells: opts.gateSnapshotJson ? [] : (opts.contextCells ?? []),
       payload,
+      model: opts.model ?? null,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
       seq: opts.seq ?? 1,
@@ -359,6 +428,34 @@ export class SmokeglassWasm {
 export async function loadSmokeglassWasm(wasmUrl) {
   const mod = await compileSmokeglassModule(wasmUrl);
   return new SmokeglassWasm(mod);
+}
+
+/**
+ * Pure-JS Base64 encoder (works identically in Browser + Node without `Buffer`).
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+export function encodeBase64(bytes) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const parts = [];
+  // 12,288 bytes become 16,384 characters, well under the argument limit of `fromCharCode`.
+  const CHUNK = 12288;
+  for (let start = 0; start < bytes.length; start += CHUNK) {
+    const end = Math.min(bytes.length, start + CHUNK);
+    const codes = new Uint8Array(Math.ceil((end - start) / 3) * 4);
+    let out = 0;
+    for (let i = start; i < end; i += 3) {
+      const b0 = bytes[i];
+      const b1 = i + 1 < end ? bytes[i + 1] : 0;
+      const b2 = i + 2 < end ? bytes[i + 2] : 0;
+      codes[out++] = alphabet.charCodeAt(b0 >> 2);
+      codes[out++] = alphabet.charCodeAt(((b0 & 0x03) << 4) | (b1 >> 4));
+      codes[out++] = i + 1 < end ? alphabet.charCodeAt(((b1 & 0x0f) << 2) | (b2 >> 6)) : 61;
+      codes[out++] = i + 2 < end ? alphabet.charCodeAt(b2 & 0x3f) : 61;
+    }
+    parts.push(String.fromCharCode.apply(null, codes));
+  }
+  return parts.join("");
 }
 
 /**
