@@ -18,10 +18,10 @@ This archived engineering brief documents the original end-to-end CLI & sandbox 
    - Support `--dry-run` / `--inspect` mode showing the exact outbound prompt + Airlock verdict + `SG-005` header warnings and asking for confirmation before sending.
 4. **Offline Local Runner & Traceback Airlock (`cli/src/runner.rs`):**
    - Execute LLM-generated Python scripts against the real local input file inside a restricted working directory with **network disabled** (Linux `unshare --user --net` when available, plus a pre-exec Python `sitecustomize.py` PEP 578 audit hook blocking sockets/HTTP/subprocesses/external writes, documenting OS isolation limits honestly).
-   - If execution fails, pass `stderr` through `smokeglass_core::scrub_traceback(...)` AND `AirlockGate::inspect_outbound(...)` before attempting at most 2 bounded repair turns.
+   - If execution fails, send no `stderr`. Describe the failure with `smokeglass_core::describe_failure(...)`, pass the request through `AirlockGate::inspect_outbound(...)`, and ask for at most 2 repairs. (M1 first shipped with scrubbed tracebacks; `SG-002` explains why that wasn't enough.)
 5. **Negative-Control Integration Tests (`SG-001`, `SG-002`, `SG-003`, `SG-006`, `SG-008`):**
    - Mock local LLM server receives ONLY frosted schema + synthetic rows; assert zero real private cells appear in any received HTTP body.
-   - Force a Python `ValueError` printing a real private cell value on Turn 1; assert the repair request sent to the mock LLM contains `<REDACTED_VALUE>` and ZERO private tokens.
+   - Force a Python `ValueError` printing a real private cell value on Turn 1; assert the repair request sent to the mock LLM contains no error text and ZERO private tokens.
    - Force generated Python to try `socket.create_connection(...)`, `_socket.socket()`, `urllib`, `subprocess`, `os.open`, `os.remove`, `os.symlink`, and outside `sqlite3.connect`; assert the offline runner blocks every one.
 
 ## Acceptance Gate

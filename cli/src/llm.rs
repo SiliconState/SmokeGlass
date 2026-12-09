@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use smokeglass_core::{
     AirlockGate, EgressLogRecord, EgressPurpose, EgressVerdict, FrostedEnvelope, LeakMatch,
-    WorkspaceEnvelope,
+    WorkspaceEnvelope, prompts,
 };
 
 use crate::input::InputFormat;
@@ -56,12 +56,14 @@ impl LlmProvider {
         }
     }
 
+    /// Undated model names: a dated one can be mistaken for a private date in the data, and stops
+    /// working when that snapshot is retired.
     #[must_use]
     pub const fn default_model(self) -> &'static str {
         match self {
-            Self::OpenAi => "gpt-4.1",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-            Self::Gemini => "gemini-2.5-pro",
+            Self::OpenAi => "gpt-6-luna",
+            Self::Anthropic => "claude-opus-5-5",
+            Self::Gemini => "gemini-3.8-flash",
         }
     }
 
@@ -116,6 +118,8 @@ pub struct OutboundInspection {
     pub indexed_token_count: usize,
     /// Column headers that triggered `SG-005` PII warnings (surfaced BEFORE user approval).
     pub flagged_headers: Vec<String>,
+    /// Columns whose values are all too short for the gate to recognize.
+    pub unguarded_columns: Vec<String>,
 }
 
 /// Result returned by `AirlockedTransport::send_messages`.
@@ -179,9 +183,10 @@ impl fmt::Display for LlmError {
             Self::AirlockBlocked { purpose, leaks } => {
                 write!(
                     f,
-                    "AIRLOCK BLOCKED outbound {:?} payload ({} private token leak(s) detected before network send)",
+                    "AIRLOCK BLOCKED outbound {:?} payload ({} private token leak(s) detected before network send)\n{}",
                     purpose,
-                    leaks.len()
+                    leaks.len(),
+                    explain_leaks(leaks)
                 )
             }
             Self::UserAborted => write!(f, "outbound send cancelled by user during --inspect"),
@@ -190,7 +195,7 @@ impl fmt::Display for LlmError {
             } => {
                 write!(
                     f,
-                    "AIRLOCK NOT PROTECTED: 0 private tokens are guarded for {total_non_empty_cells} non-empty cell(s) (values are too short to index). Refusing to send to a remote endpoint; retry with --strict, use a loopback LLM endpoint, or keep the analysis offline"
+                    "AIRLOCK NOT PROTECTED: most rows have no value long enough to recognize in outbound text ({total_non_empty_cells} non-empty cell(s)). Refusing to send to a remote endpoint; retry with --strict, use a loopback LLM endpoint, or keep the analysis offline"
                 )
             }
             Self::Serialize(msg) => write!(f, "failed to serialize outbound request JSON: {msg}"),
@@ -214,6 +219,27 @@ impl fmt::Display for LlmError {
 }
 
 impl std::error::Error for LlmError {}
+
+/// Say which columns matched and what usually fixes it. Never includes the values.
+#[must_use]
+pub fn explain_leaks(leaks: &[LeakMatch]) -> String {
+    let columns: std::collections::BTreeSet<&str> =
+        leaks.iter().map(|l| l.column_name.as_str()).collect();
+    let shown: Vec<String> = columns.iter().take(6).map(|c| format!("`{c}`")).collect();
+    let more = columns.len().saturating_sub(shown.len());
+    let suffix = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "  Matched values from: {}{suffix}.\n  \
+         Usual causes: a column header or file name repeats a private value (rename it, or use \
+         --sanitize-headers), or the question spells a value in a way that could not be replaced \
+         with a stand-in (spell it as it appears in the file).",
+        shown.join(", ")
+    )
+}
 
 /// Single mandatory outbound network gateway.
 ///
@@ -275,7 +301,7 @@ impl AirlockedTransport {
     /// Inspect, optionally confirm, audit-log, and send an LLM request.
     ///
     /// Ordering guarantees a truthful audit log:
-    /// 1. `AirlockGate::inspect_outbound(&body_json)` runs on the exact HTTP JSON body bytes.
+    /// 1. `AirlockGate::inspect_outbound` runs on the HTTP JSON body (all but the model name).
     /// 2. If `Block(leaks)`: writes a `block` audit record (without raw secret text) and aborts.
     /// 3. If `dry_run`: writes a `dry_run_inspection` record and returns (no API key or socket).
     /// 4. Validates API key presence before prompting `--inspect` or writing an `allow` send record.
@@ -301,9 +327,18 @@ impl AirlockedTransport {
         let body_json =
             serde_json::to_string(&body_value).map_err(|e| LlmError::Serialize(e.to_string()))?;
 
-        // 1. Mandatory Airlock byte scan on the EXACT serialized HTTP body bytes AND the raw
-        //    prompts (defense-in-depth against any wire-encoding mismatch).
-        let verdict = match self.gate.inspect_outbound(&body_json) {
+        // 1. Mandatory Airlock scan of the serialized HTTP body AND the raw prompts
+        //    (defense-in-depth against any wire-encoding mismatch). The model name comes from the
+        //    command line, never from the data, and is left out of the scan: a customer called
+        //    Claude would otherwise block every request.
+        let scanned_json = serde_json::to_string(&build_provider_request_body(
+            self.config.provider,
+            "",
+            system_prompt,
+            user_prompt,
+        ))
+        .map_err(|e| LlmError::Serialize(e.to_string()))?;
+        let verdict = match self.gate.inspect_outbound(&scanned_json) {
             EgressVerdict::Block(leaks) => EgressVerdict::Block(leaks),
             EgressVerdict::Allow => match self.gate.inspect_outbound(user_prompt) {
                 EgressVerdict::Block(leaks) => EgressVerdict::Block(leaks),
@@ -351,6 +386,7 @@ impl AirlockedTransport {
             payload_json: body_json.clone(),
             indexed_token_count: self.gate.indexed_token_count(),
             flagged_headers: self.flagged_headers.clone(),
+            unguarded_columns: self.gate.unguarded_columns().to_vec(),
         };
 
         // 3. Dry-run: log `dry_run_inspection` and return with zero network activity.
@@ -498,22 +534,6 @@ pub fn build_analysis_prompts(
         .to_json_pretty()
         .map_err(|e| LlmError::Serialize(e.to_string()))?;
 
-    let system_prompt = "\
-You are a blindfolded data analysis assistant. You NEVER receive real private rows, only a \
-frosted schema envelope (`smokeglass-envelope-v1`) and synthetic placeholder rows.\n\
-Write a clean, self-contained Python 3 script using the Python standard library (`csv`, `sqlite3`, \
-`json`, `math`, `statistics`, `collections`, `datetime`, `pathlib`, `os`).\n\
-Runtime environment variables provided offline on the user's machine:\n\
-- SMOKEGLASS_INPUT_PATH: path to the real local input file (read-only)\n\
-- SMOKEGLASS_INPUT_FORMAT: \"csv\", \"tsv\", or \"sqlite\"\n\
-- SMOKEGLASS_SQLITE_TABLE: SQLite table name when format is \"sqlite\"\n\
-- SMOKEGLASS_OUTPUT_DIR: directory where you may save result files (e.g., result.csv, report.html, summary.json)\n\
-Strict rules:\n\
-1. NEVER make network calls, spawn subprocesses, or access paths outside SMOKEGLASS_INPUT_PATH and SMOKEGLASS_OUTPUT_DIR.\n\
-2. Handle missing/empty cells or unexpected formatting defensively.\n\
-3. Print a clear, concise summary to stdout.\n\
-4. Respond with a single fenced ```python ... ``` code block.";
-
     let format_note = match (input_format, sqlite_table) {
         (InputFormat::Sqlite, Some(tbl)) => {
             format!("Input format: sqlite (table `{tbl}` via SMOKEGLASS_SQLITE_TABLE)")
@@ -527,11 +547,10 @@ Strict rules:\n\
         }
     };
 
-    let user_prompt = format!(
-        "Task:\n{user_question}\n\n{format_note}\n\nFrosted Schema Envelope (synthetic rows only):\n```json\n{envelope_json}\n```"
-    );
-
-    Ok((system_prompt.to_owned(), user_prompt))
+    Ok((
+        prompts::python_single_system(),
+        prompts::python_single_user(user_question, &format_note, &envelope_json),
+    ))
 }
 
 /// Build blindfolded Turn-1 prompts for multi-table offline SQL joins using ONLY a
@@ -545,53 +564,15 @@ pub fn build_workspace_analysis_prompts(
         .to_json_pretty()
         .map_err(|e| LlmError::Serialize(e.to_string()))?;
 
-    let system_prompt = "\
-You are a blindfolded multi-table data analysis assistant. You NEVER receive real private rows, \
-only a frosted workspace envelope (`smokeglass-workspace-envelope-v1`), synthetic placeholder \
-rows, and schema-only join hints.\n\
-Write a clean, self-contained Python 3 script using the Python standard library (`sqlite3`, `csv`, \
-`json`, `math`, `statistics`, `collections`, `datetime`, `pathlib`, `os`).\n\
-Runtime environment variables provided offline on the user's machine:\n\
-- SMOKEGLASS_INPUT_PATH: path to a read-only local SQLite database containing ALL tables\n\
-- SMOKEGLASS_INPUT_FORMAT: \"sqlite\"\n\
-- SMOKEGLASS_TABLES_JSON: JSON array mapping each original table_name to its SQLite table name\n\
-- SMOKEGLASS_OUTPUT_DIR: directory where you may save result files (e.g., result.csv, report.html, summary.json)\n\
-Strict rules:\n\
-1. Open SMOKEGLASS_INPUT_PATH read-only (`sqlite3.connect(f\"file:{path}?mode=ro\", uri=True)`) and perform joins via SQL.\n\
-2. NEVER make network calls, spawn subprocesses, or access paths outside SMOKEGLASS_INPUT_PATH and SMOKEGLASS_OUTPUT_DIR.\n\
-3. Print a clear, concise summary to stdout and save tabular results as CSV into SMOKEGLASS_OUTPUT_DIR.\n\
-4. Respond with a single fenced ```python ... ``` code block.";
-
     let mapping_lines: Vec<String> = sql_table_mappings
         .iter()
         .map(|(orig, sql_tbl)| format!("- `{orig}` -> SQLite table `\"{sql_tbl}\"`"))
         .collect();
 
-    let user_prompt = format!(
-        "Task:\n{user_question}\n\nStaged SQLite tables in SMOKEGLASS_INPUT_PATH:\n{}\n\nFrosted Workspace Envelope (synthetic rows only):\n```json\n{envelope_json}\n```",
-        mapping_lines.join("\n")
-    );
-
-    Ok((system_prompt.to_owned(), user_prompt))
-}
-
-/// Build a bounded repair-turn user prompt from a SCRUBBED execution traceback (`SG-002`).
-#[must_use]
-pub fn build_repair_prompt(
-    user_question: &str,
-    previous_script: &str,
-    scrubbed_traceback: &str,
-    attempt_num: usize,
-) -> String {
-    let truncated_tb: String = scrubbed_traceback.chars().take(4000).collect();
-    format!(
-        "Repair attempt {attempt_num} for task:\n{user_question}\n\n\
-         Your previous Python script failed during offline execution. Private cell values have been \
-         replaced with `<REDACTED_VALUE>`.\n\n\
-         Previous script:\n```python\n{previous_script}\n```\n\n\
-         Scrubbed traceback:\n```\n{truncated_tb}\n```\n\n\
-         Return a complete fixed Python 3 script inside a single fenced ```python ... ``` code block."
-    )
+    Ok((
+        prompts::python_workspace_system(),
+        prompts::python_workspace_user(user_question, &mapping_lines.join("\n"), &envelope_json),
+    ))
 }
 
 /// Extract Python source code from fenced Markdown code blocks returned by an LLM.
@@ -656,14 +637,26 @@ pub fn extract_python_code(assistant_text: &str) -> String {
     }
 }
 
+/// OpenAI's reasoning families (`o1`, `o3`, ..., `gpt-5` and later) reject `temperature`.
 fn is_openai_reasoning_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
-    base.starts_with("o1")
-        || base.starts_with("o3")
-        || base.starts_with("o4")
-        || base.starts_with("gpt-5")
+    let leading_number = |s: &str| {
+        s.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    };
+    base.strip_prefix('o').and_then(leading_number).is_some()
+        || base
+            .strip_prefix("gpt-")
+            .and_then(leading_number)
+            .is_some_and(|n| n >= 5)
 }
+
+/// Output limit for Claude, which also has to cover its thinking.
+const ANTHROPIC_MAX_TOKENS: u32 = 16_384;
 
 fn build_provider_request_body(
     provider: LlmProvider,
@@ -694,7 +687,7 @@ fn build_provider_request_body(
         }
         LlmProvider::Anthropic => json!({
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
             "system": system_prompt,
             "messages": [
                 { "role": "user", "content": user_prompt }
@@ -771,6 +764,30 @@ fn extract_provider_response_text(
             .filter(|s| !s.is_empty()),
     };
 
+    let first = |list: &str| parsed.get(list).and_then(|items| items.get(0));
+    let reason = match provider {
+        LlmProvider::OpenAi => first("choices").and_then(|c| c.get("finish_reason")),
+        LlmProvider::Anthropic => parsed.get("stop_reason"),
+        LlmProvider::Gemini => first("candidates").and_then(|c| c.get("finishReason")),
+    };
+    // Half a script is worse than none.
+    if let Some(
+        reason @ ("length"
+        | "content_filter"
+        | "refusal"
+        | "max_tokens"
+        | "model_context_window_exceeded"
+        | "MAX_TOKENS"
+        | "SAFETY"
+        | "RECITATION"
+        | "PROHIBITED_CONTENT"
+        | "SPII"),
+    ) = reason.and_then(Value::as_str)
+    {
+        return Err(LlmError::ResponseParse(format!(
+            "the model stopped early ({reason}); rephrase or simplify the question, or try another --model"
+        )));
+    }
     text_opt.ok_or_else(|| {
         LlmError::ResponseParse(format!(
             "missing expected text field in {} response",
@@ -779,7 +796,7 @@ fn extract_provider_response_text(
     })
 }
 
-fn next_existing_log_seq(path: &Path) -> Result<u64, LlmError> {
+pub(crate) fn next_existing_log_seq(path: &Path) -> Result<u64, LlmError> {
     if !path.exists() {
         return Ok(0);
     }
@@ -809,7 +826,7 @@ fn next_existing_log_seq(path: &Path) -> Result<u64, LlmError> {
     Ok(count.max(max_seq))
 }
 
-fn append_egress_record(path: &Path, record: &EgressLogRecord) -> Result<(), LlmError> {
+pub(crate) fn append_egress_record(path: &Path, record: &EgressLogRecord) -> Result<(), LlmError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -951,6 +968,16 @@ Done.";
         let reasoning_body =
             build_provider_request_body(LlmProvider::OpenAi, "o3-mini", "sys", "usr");
         assert!(reasoning_body.get("temperature").is_none());
+        for (model, reasoning) in [
+            ("gpt-6-luna", true),
+            ("openai/gpt-5.2", true),
+            ("o4-mini", true),
+            ("gpt-4.1", false),
+            ("gpt-oss:20b", false),
+            ("olmo-3", false),
+        ] {
+            assert_eq!(is_openai_reasoning_model(model), reasoning, "{model}");
+        }
         assert_eq!(
             redact_secret("err sk-secret-123", "sk-secret-123"),
             "err <REDACTED_API_KEY>"
@@ -964,20 +991,41 @@ Done.";
 
         let anthropic_body = build_provider_request_body(
             LlmProvider::Anthropic,
-            "claude-sonnet-4-20250514",
+            LlmProvider::Anthropic.default_model(),
             "sys",
             "usr",
         );
         assert_eq!(anthropic_body["system"], "sys");
         let anthropic_txt = extract_provider_response_text(
             LlmProvider::Anthropic,
-            r#"{"content":[{"type":"text","text":"print(2)"}]}"#,
+            r#"{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"print(2)"}]}"#,
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(anthropic_txt, "print(2)");
+        for (provider, body) in [
+            (
+                LlmProvider::Anthropic,
+                r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"print("}]}"#,
+            ),
+            (
+                LlmProvider::Anthropic,
+                r#"{"stop_reason":"model_context_window_exceeded","content":[{"type":"text","text":"print("}]}"#,
+            ),
+            (
+                LlmProvider::OpenAi,
+                r#"{"choices":[{"finish_reason":"length","message":{"content":"print("}}]}"#,
+            ),
+            (
+                LlmProvider::Gemini,
+                r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"print("}]}}]}"#,
+            ),
+        ] {
+            let cut_off = extract_provider_response_text(provider, body);
+            assert!(matches!(cut_off, Err(LlmError::ResponseParse(_))), "{body}");
+        }
 
         let gemini_body =
-            build_provider_request_body(LlmProvider::Gemini, "gemini-2.5-pro", "sys", "usr");
+            build_provider_request_body(LlmProvider::Gemini, "gemini-3.8-flash", "sys", "usr");
         assert_eq!(gemini_body["contents"][0]["parts"][0]["text"], "usr");
         let gemini_txt = extract_provider_response_text(
             LlmProvider::Gemini,

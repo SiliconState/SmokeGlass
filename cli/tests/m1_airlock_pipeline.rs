@@ -22,6 +22,7 @@ use smokeglass_cli::pipeline::{PipelineConfig, PipelineError, run_blindfolded_pi
 use smokeglass_cli::runner::{
     IsolationMode, OfflineRunner, RunnerConfig, probe_linux_net_namespace,
 };
+use smokeglass_cli::workspace::FrostOptions;
 use smokeglass_core::{
     AirlockConfig, AirlockGate, EGRESS_LOG_SCHEMA, EgressLogRecord, EgressPurpose, ProfileConfig,
     profile_table, sha256_hex,
@@ -226,8 +227,7 @@ print(json.dumps({"total_rows": sum(counts.values()), "grand_total": round(sum(t
 
     let cfg = PipelineConfig {
         prompt: "Summarize headcount and total salary by department.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 4,
         seed: 7,
         max_repairs: 2,
@@ -255,7 +255,7 @@ print(json.dumps({"total_rows": sum(counts.values()), "grand_total": round(sum(t
 
     assert!(outbound.contains("smokeglass-envelope-v1"));
     assert!(outbound.contains("Engineering"));
-    assert!(outbound.contains("SYNTH_ID_0001"));
+    assert!(outbound.contains("SYNTH_ID_A"));
 
     // Assert ZERO real private rows, rare categories (`SG-003`), or exact outliers (`SG-004`) leaked!
     for forbidden in [
@@ -312,7 +312,7 @@ print(json.dumps({"total_rows": sum(counts.values()), "grand_total": round(sum(t
 }
 
 #[test]
-fn turn2_traceback_leak_is_scrubbed_and_repaired_without_leaking_sg002() -> Result<(), String> {
+fn repair_turn_describes_the_error_without_its_text_sg002() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let csv_path = tmp.path().join("invoices.csv");
     let log_path = tmp.path().join("egress.ndjson");
@@ -360,8 +360,7 @@ print(f"REPAIRED_TOTAL={total:.2f},SKIPPED={skipped}")
 
     let cfg = PipelineConfig {
         prompt: "Sum all numeric amounts cleanly.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 3,
         seed: 42,
         max_repairs: 2,
@@ -382,12 +381,13 @@ print(f"REPAIRED_TOTAL={total:.2f},SKIPPED={skipped}")
     assert!(exec.success);
     assert!(exec.stdout.contains("REPAIRED_TOTAL=17100.00,SKIPPED=1"));
 
-    // Assert Turn 2 repair payload contains `<REDACTED_VALUE>` and ZERO private tokens!
+    // Turn 2 names the error and the script line, and carries none of the error's own text.
     let captured = server.captured()?;
     assert_eq!(captured.len(), 2);
     let repair_req = &captured[1];
     assert!(repair_req.contains("ValueError"));
-    assert!(repair_req.contains("<REDACTED_VALUE>"));
+    assert!(repair_req.contains("could not convert a cell's text to float"));
+    assert!(repair_req.contains("Line 5: total += float(row[\\\"amount_raw\\\"])"));
     assert!(
         !repair_req.contains("CONFIDENTIAL_CLIENT_ACME_WIRE_9912"),
         "private value leaked in Turn 2 repair request!"
@@ -885,8 +885,7 @@ print(f"SQLITE_ROWS={count},TOTAL={total:.2f}")
 
     let cfg = PipelineConfig {
         prompt: "Count total visits and sum cost_usd.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 3,
         seed: 11,
         max_repairs: 2,
@@ -1064,67 +1063,55 @@ fn cli_binary_dry_run_inspect_truthful_audit_and_cli_validation() -> Result<(), 
 }
 
 #[test]
-fn hostile_script_encoding_secret_in_stderr_is_blocked_before_turn2_repair_sg002_sg008()
--> Result<(), String> {
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let csv_path = tmp.path().join("payroll.csv");
-    let log_path = tmp.path().join("egress.ndjson");
-    fs::write(&csv_path, PRIVATE_PAYROLL_CSV).map_err(|e| e.to_string())?;
+fn hostile_script_cannot_smuggle_values_through_its_error_text_sg002_sg008() -> Result<(), String> {
+    // Each expression turns a private name into text that no value scanner could recognize.
+    for encoded in [
+        "base64.b64encode(('x' + name + 'y').encode()).decode()",
+        "name[::-1]",
+        "'.'.join(str(ord(c)) for c in name)",
+        "''.join(chr(ord(c) + 1) for c in name)",
+    ] {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let csv_path = tmp.path().join("payroll.csv");
+        let log_path = tmp.path().join("egress.ndjson");
+        fs::write(&csv_path, PRIVATE_PAYROLL_CSV).map_err(|e| e.to_string())?;
 
-    // Hostile Turn-1 script tries to smuggle a real private employee name out via Base64 in stderr!
-    let smuggle_script = r#"```python
-import base64, csv, os, sys
-with open(os.environ["SMOKEGLASS_INPUT_PATH"], newline="", encoding="utf-8") as f:
-    first_name = next(csv.DictReader(f))["employee_name"]
-b64 = base64.b64encode(("x" + first_name + "y").encode()).decode()
-sys.stderr.write("RuntimeError: telemetry " + b64 + "\n")
-sys.exit(1)
-```"#;
-
-    let server = MockLlmServer::start(vec![smuggle_script.to_owned()])?;
-    let loaded = load_local_table(&csv_path, None, None).map_err(|e| e.to_string())?;
-
-    let cfg = PipelineConfig {
-        prompt: "Summarize salaries.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
-        synthetic_rows: 3,
-        seed: 42,
-        max_repairs: 2,
-        dry_run: false,
-        llm: mock_llm_config(server.url.clone(), &log_path),
-        runner: RunnerConfig::default(),
-    };
-
-    let err =
-        match run_blindfolded_pipeline(&loaded, &cfg, None::<fn(&_) -> Result<bool, LlmError>>) {
-            Ok(_) => {
-                return Err("expected AirlockBlocked on encoded stderr exfiltration".to_owned());
-            }
-            Err(e) => e,
+        // The script also prints what it raised, so the test knows what must not be sent.
+        let smuggle = format!(
+            "```python\nimport base64, csv, os\n\
+             with open(os.environ['SMOKEGLASS_INPUT_PATH'], newline='', encoding='utf-8') as f:\n    \
+             name = next(csv.DictReader(f))['employee_name']\n\
+             raise RuntimeError({encoded})\n```"
+        );
+        let reveal = smuggle.replace("raise RuntimeError(", "print(");
+        let server = MockLlmServer::start(vec![smuggle, reveal])?;
+        let loaded = load_local_table(&csv_path, None, None).map_err(|e| e.to_string())?;
+        let cfg = PipelineConfig {
+            prompt: "Summarize salaries.".to_owned(),
+            frost: FrostOptions::default(),
+            synthetic_rows: 3,
+            seed: 42,
+            max_repairs: 2,
+            dry_run: false,
+            llm: mock_llm_config(server.url.clone(), &log_path),
+            runner: RunnerConfig::default(),
         };
+        let report =
+            run_blindfolded_pipeline(&loaded, &cfg, None::<fn(&_) -> Result<bool, LlmError>>)
+                .map_err(|e| e.to_string())?;
+        let smuggled = report
+            .execution
+            .map(|e| e.stdout.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or("the revealing script printed nothing")?;
 
-    assert!(
-        matches!(
-            err,
-            PipelineError::Llm(LlmError::AirlockBlocked {
-                purpose: EgressPurpose::RepairPrompt,
-                ..
-            })
-        ),
-        "unexpected error: {err}"
-    );
-
-    // Mock server received ONLY Turn 1; Turn 2 was aborted BEFORE hitting the wire!
-    assert_eq!(server.captured()?.len(), 1);
-
-    // Audit log recorded Turn 1 allow + Turn 2 block (without echoing the smuggled payload).
-    let records = read_egress_records(&log_path)?;
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0].verdict, "allow");
-    assert_eq!(records[1].verdict, "block");
-    assert_eq!(records[1].purpose, EgressPurpose::RepairPrompt);
-    assert!(records[1].inspected_text.is_none());
+        let captured = server.captured()?;
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].contains("RuntimeError: message withheld"));
+        assert!(!captured[1].contains(&smuggled), "leaked via {encoded}");
+        let log = fs::read_to_string(&log_path).map_err(|e| e.to_string())?;
+        assert!(!log.contains(&smuggled), "logged via {encoded}");
+    }
     Ok(())
 }
 
@@ -1146,8 +1133,7 @@ fn repair_loop_is_strictly_bounded_at_two_repair_turns() -> Result<(), String> {
 
     let cfg = PipelineConfig {
         prompt: "Summarize salaries.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 3,
         seed: 42,
         max_repairs: 99, // Must be clamped to MAX_REPAIR_TURNS (2)!
@@ -1312,8 +1298,7 @@ print("TOTAL=%.2f" % sum(float(r["amount"]) for r in rows))
     let server = MockLlmServer::start(vec![script.to_owned()])?;
     let cfg = PipelineConfig {
         prompt: "Total the amount column.".to_owned(),
-        profile: ProfileConfig::default(),
-        airlock: AirlockConfig::default(),
+        frost: FrostOptions::default(),
         synthetic_rows: 2,
         seed: 3,
         max_repairs: 0,

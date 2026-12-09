@@ -1,0 +1,12 @@
+{
+  "name": "smokeglass",
+  "description": "SmokeGlass: analyze private data with AI that never sees it.",
+  "owner": { "name": "SiliconState" },
+  "plugins": [
+    {
+      "name": "smokeglass",
+      "source": "./plugins/smokeglass",
+      "description": "Keeps customer records out of Claude's context, and lets Claude analyze private files without seeing them."
+    }
+  ]
+}

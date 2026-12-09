@@ -1,0 +1,10 @@
+{
+  "name": "smokeglass",
+  "version": "0.1.0-alpha.0",
+  "description": "Keeps the customer records in your project's data files out of Claude's context, and lets Claude analyze those files without seeing them.",
+  "author": { "name": "SiliconState", "url": "https://github.com/SiliconState" },
+  "homepage": "https://github.com/SiliconState/SmokeGlass/blob/main/docs/CLAUDE_CODE.md",
+  "repository": "https://github.com/SiliconState/SmokeGlass",
+  "license": "MIT",
+  "keywords": ["privacy", "pii", "csv", "sqlite", "data-analysis"]
+}

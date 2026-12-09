@@ -6,7 +6,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::formats::{cell_number, detect_date_format, detect_number_format, writes_decimal_comma};
 use crate::synth::{SyntheticRow, SyntheticTable, SyntheticValue};
+use crate::vocab::{header_words, is_public_label};
 
 /// Schema discriminator string for single-table frosted envelopes (`SPEC.md` §1).
 pub const ENVELOPE_SCHEMA: &str = "smokeglass-envelope-v1";
@@ -145,9 +147,18 @@ pub struct ColumnProfile {
     pub inferred_type: ColumnType,
     pub null_pct: u8,
     pub distinct_ratio_pct: u8,
-    /// Populated ONLY for `Categorical` values occurring `>= k_anonymity_threshold` times.
+    /// How numbers or dates are written in this column, from the closed set in `formats.rs`
+    /// (`$9,999.99`, `MM/DD/YYYY`). Absent for plain numbers and ISO dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<String>,
+    /// Populated ONLY for `Categorical` values occurring `>= k_anonymity_threshold` times. Each
+    /// entry is a generic word (`vocab.rs`), a label from a column the user released, or a
+    /// placeholder (`labels.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_categories: Vec<String>,
+    /// True when some labels of this column are private: shown as placeholders, or left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_labels: bool,
     /// Coarsened lower bound for numeric columns (suppressed if non-null count < k).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coarse_min: Option<f64>,
@@ -305,13 +316,13 @@ pub fn infer_join_hints(profiles: &[&TableProfile]) -> Vec<JoinHint> {
             let right_stems = table_key_stems(&right.table_name);
 
             for lc in &left.columns {
-                let lc_norm = lc.name.to_ascii_lowercase();
+                let lc_norm = header_words(&lc.name).join("_");
                 for rc in &right.columns {
-                    let rc_norm = rc.name.to_ascii_lowercase();
+                    let rc_norm = header_words(&rc.name).join("_");
                     if !types_join_compatible(lc.inferred_type, rc.inferred_type) {
                         continue;
                     }
-                    if lc_norm == rc_norm {
+                    if lc_norm == rc_norm && !lc_norm.is_empty() {
                         if NON_JOIN_GENERIC.contains(&lc_norm.as_str()) {
                             continue;
                         }
@@ -483,6 +494,31 @@ fn sniff_csv_delimiter(input: &str) -> char {
     ','
 }
 
+/// Write a table as RFC 4180 CSV text that `parse_csv` reads back cell for cell.
+///
+/// Fields with a semicolon or a tab are quoted as well as those with a comma, so the delimiter
+/// sniffing of `parse_csv` always settles on the comma.
+#[must_use]
+pub fn write_csv(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
+        for (idx, cell) in row.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if cell.contains([',', ';', '\t', '"', '\n', '\r']) {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Parse tab-separated values (TSV) with quoted-field support and header sanitization.
 pub fn parse_tsv(input: &str) -> Result<RawTable, ProfileError> {
     parse_delimited(input, '\t')
@@ -561,8 +597,21 @@ pub fn parse_delimited(input: &str, delimiter: char) -> Result<RawTable, Profile
 }
 
 /// Build a frosted `TableProfile` from `table` obeying k-anonymity and coarse-bound suppression.
+/// Only generic category labels are included; `labels::profile_workspace` adds placeholders for the
+/// private ones.
 #[must_use]
 pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig) -> TableProfile {
+    profile_with_withheld_labels(table_name, table, config).0
+}
+
+/// `profile_table` plus, per column index, the frequent labels it withheld in order of first
+/// appearance. Those are raw private cells and must stay out of every profile.
+pub(crate) fn profile_with_withheld_labels(
+    table_name: &str,
+    table: &RawTable,
+    config: &ProfileConfig,
+) -> (TableProfile, Vec<(usize, Vec<String>)>) {
+    let mut withheld_by_column = Vec::new();
     let row_count = table.rows.len();
     let k = config.k_anonymity_threshold.max(1);
     let mut columns = Vec::with_capacity(table.headers.len());
@@ -593,18 +642,17 @@ pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig)
             .map_or(0, |v| u8::try_from(v).unwrap_or(100));
 
         let header_warning = looks_like_pii(header) || looks_like_prompt_injection(header);
-        let name_suggests_id = header_suggests_identifier(header);
-
-        let inferred_type = infer_column_type(
+        let (inferred_type, format_hint) = infer_column_type(
             &non_empty,
             &freq,
             distinct_ratio_pct,
-            name_suggests_id,
+            header_meaning(header),
             k,
             config.max_categories,
         );
 
         let mut allowed_categories = Vec::new();
+        let mut private_labels = false;
         let mut coarse_min = None;
         let mut coarse_max = None;
         let mut approx_max_len = None;
@@ -614,16 +662,12 @@ pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig)
                 if non_empty.len() >= k {
                     let mut min_v = f64::INFINITY;
                     let mut max_v = f64::NEG_INFINITY;
+                    // `5.000 €` is five thousand in a column that also holds `12,50 €`.
+                    let decimal_comma = writes_decimal_comma(format_hint.as_deref());
                     for &s in &non_empty {
-                        if let Ok(v) = s.parse::<f64>()
-                            && v.is_finite()
-                        {
-                            if v < min_v {
-                                min_v = v;
-                            }
-                            if v > max_v {
-                                max_v = v;
-                            }
+                        if let Some((v, _)) = cell_number(s, decimal_comma) {
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
                         }
                     }
                     if min_v.is_finite()
@@ -637,10 +681,23 @@ pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig)
                 }
             }
             ColumnType::Categorical => {
+                // A row count says nothing about how many people a label covers, so only generic
+                // words are shown as they are (`vocab.rs`).
+                let mut withheld: Vec<String> = Vec::new();
                 for (&label, &count) in &freq {
-                    if count >= k && !looks_like_pii(label) {
-                        allowed_categories.push(label.to_owned());
+                    if count < k {
+                        continue;
                     }
+                    if is_public_label(label, header) {
+                        allowed_categories.push(label.to_owned());
+                    } else {
+                        withheld.push(label.to_owned());
+                    }
+                }
+                if !withheld.is_empty() {
+                    private_labels = true;
+                    withheld.sort_by_key(|l| non_empty.iter().position(|v| v == l));
+                    withheld_by_column.push((col_idx, withheld));
                 }
             }
             ColumnType::FreeText => {
@@ -660,7 +717,9 @@ pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig)
             inferred_type,
             null_pct,
             distinct_ratio_pct,
+            format_hint,
             allowed_categories,
+            private_labels,
             coarse_min,
             coarse_max,
             approx_max_len,
@@ -673,13 +732,14 @@ pub fn profile_table(table_name: &str, table: &RawTable, config: &ProfileConfig)
         None
     };
 
-    TableProfile {
+    let profile = TableProfile {
         table_name: table_name.to_owned(),
         row_count_bucket: bucket_row_count(row_count),
         k_anonymity_threshold: k,
         extraction_confidence,
         columns,
-    }
+    };
+    (profile, withheld_by_column)
 }
 
 /// Emit a deterministic compact `smokeglass-envelope-v1` JSON string from `TableProfile` +
@@ -723,20 +783,20 @@ fn infer_column_type(
     non_empty: &[&str],
     freq: &BTreeMap<&str, usize>,
     distinct_ratio_pct: u8,
-    name_suggests_id: bool,
+    header: HeaderMeaning,
     k: usize,
     max_categories: usize,
-) -> ColumnType {
+) -> (ColumnType, Option<String>) {
     if non_empty.is_empty() {
-        return ColumnType::FreeText;
+        return (ColumnType::FreeText, None);
     }
 
-    if name_suggests_id {
-        return ColumnType::IdentifierRedacted;
+    if header == HeaderMeaning::Identifier {
+        return (ColumnType::IdentifierRedacted, None);
     }
 
     if non_empty.iter().all(|s| is_boolean_literal(s)) {
-        return ColumnType::Boolean;
+        return (ColumnType::Boolean, None);
     }
     let has_padded_code = non_empty.iter().any(|s| has_leading_zero_code(s));
     if !has_padded_code && non_empty.iter().all(|s| is_pure_integer_digits(s)) {
@@ -752,35 +812,45 @@ fn infer_column_type(
                     .any(|s| s.trim_start_matches(['+', '-']).len() >= 9))
             || non_empty.iter().any(|s| s.parse::<i64>().is_err())
         {
-            return ColumnType::IdentifierRedacted;
+            return (ColumnType::IdentifierRedacted, None);
         }
-        return ColumnType::Integer;
+        return (ColumnType::Integer, None);
     }
     if !has_padded_code
         && non_empty
             .iter()
             .all(|s| s.parse::<f64>().is_ok_and(f64::is_finite))
     {
-        return ColumnType::Float;
+        return (ColumnType::Float, None);
     }
     if non_empty.iter().all(|s| is_iso_date(s)) {
-        return ColumnType::Date;
+        return (ColumnType::Date, None);
+    }
+    if !has_padded_code && let Some((format, _)) = detect_number_format(non_empty) {
+        return (ColumnType::Float, Some(format.to_hint()));
+    }
+    if let Some(format) = detect_date_format(non_empty) {
+        return (ColumnType::Date, Some(format.to_hint()));
+    }
+    // A column about people that holds text holds names, however often each one repeats.
+    if header == HeaderMeaning::Person {
+        return (ColumnType::IdentifierRedacted, None);
     }
 
     if non_empty.len() >= 5 && distinct_ratio_pct >= 85 {
-        return ColumnType::IdentifierRedacted;
+        return (ColumnType::IdentifierRedacted, None);
     }
 
     if non_empty.iter().any(|s| looks_like_pii(s)) {
-        return ColumnType::IdentifierRedacted;
+        return (ColumnType::IdentifierRedacted, None);
     }
 
     let has_k_category = freq.values().any(|&c| c >= k);
     if freq.len() <= max_categories && has_k_category {
-        return ColumnType::Categorical;
+        return (ColumnType::Categorical, None);
     }
 
-    ColumnType::FreeText
+    (ColumnType::FreeText, None)
 }
 
 fn is_pure_integer_digits(s: &str) -> bool {
@@ -807,13 +877,118 @@ fn sanitize_header(raw: &str, idx: usize) -> String {
     }
 }
 
-fn header_suggests_identifier(header: &str) -> bool {
-    let lower = header.to_ascii_lowercase();
+/// What a header says about the values under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderMeaning {
+    /// Identifiers whatever the values look like (`ssn`, `Customer ID`, `DOB`).
+    Identifier,
+    /// People, when the values are text (`Patient Name`, `Sales Rep`). `Members` over a column of
+    /// counts stays numeric.
+    Person,
+    Other,
+}
+
+/// Singular words for people. Sorted for binary search.
+const PERSON_WORDS: &[&str] = &[
+    "agent",
+    "applicant",
+    "approver",
+    "assignee",
+    "attendee",
+    "attorney",
+    "author",
+    "beneficiary",
+    "broker",
+    "buyer",
+    "caller",
+    "candidate",
+    "cardholder",
+    "caregiver",
+    "client",
+    "clinician",
+    "coach",
+    "contact",
+    "counsel",
+    "customer",
+    "defendant",
+    "dentist",
+    "doctor",
+    "driver",
+    "employee",
+    "forename",
+    "guardian",
+    "guest",
+    "host",
+    "instructor",
+    "landlord",
+    "lawyer",
+    "manager",
+    "member",
+    "nickname",
+    "nurse",
+    "occupant",
+    "owner",
+    "parent",
+    "participant",
+    "passenger",
+    "patient",
+    "payee",
+    "payer",
+    "payor",
+    "person",
+    "physician",
+    "plaintiff",
+    "practitioner",
+    "professor",
+    "provider",
+    "pupil",
+    "recipient",
+    "rep",
+    "reporter",
+    "representative",
+    "requester",
+    "requestor",
+    "resident",
+    "reviewer",
+    "salesman",
+    "salesperson",
+    "seller",
+    "sender",
+    "signatory",
+    "signer",
+    "spouse",
+    "staff",
+    "student",
+    "submitter",
+    "subscriber",
+    "supervisor",
+    "surgeon",
+    "surname",
+    "teacher",
+    "technician",
+    "tenant",
+    "therapist",
+    "traveler",
+    "tutor",
+    "user",
+    "witness",
+    "worker",
+];
+
+fn is_person_word(word: &str) -> bool {
+    let known = |w: &str| PERSON_WORDS.binary_search(&w).is_ok();
+    known(word) || word.strip_suffix('s').is_some_and(known)
+}
+
+fn header_meaning(header: &str) -> HeaderMeaning {
+    let words = header_words(header);
+    let joined = words.join("_");
     for needle in [
         "ssn",
         "social_security",
         "socialsecurity",
         "email",
+        "e_mail",
         "phone",
         "mobile",
         "passport",
@@ -835,16 +1010,66 @@ fn header_suggests_identifier(header: &str) -> bool {
         "surname",
         "address",
         "birth_date",
+        "birthdate",
+        "birthday",
         "date_of_birth",
         "customer_name",
         "patient_name",
         "employee_name",
+        "medical_record",
+        "driver_license",
+        "drivers_license",
     ] {
-        if lower.contains(needle) {
-            return true;
+        if joined.contains(needle) {
+            return HeaderMeaning::Identifier;
         }
     }
-    lower == "id" || lower.ends_with("_id") || lower == "name" || lower == "dob"
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let last = words.last().map_or("", String::as_str);
+    if matches!(
+        last,
+        "id" | "ids" | "uuid" | "guid" | "ein" | "itin" | "mrn" | "npi" | "vin"
+    ) || has("dob")
+        || joined == "name"
+    {
+        return HeaderMeaning::Identifier;
+    }
+    // `Account No`, `Policy Number`, `acct #`
+    let numbers_something_personal = [
+        "account", "acct", "card", "case", "claim", "license", "licence", "policy", "tax",
+    ]
+    .iter()
+    .any(|w| has(w))
+        || words.iter().any(|w| is_person_word(w));
+    if matches!(last, "no" | "num" | "number") && numbers_something_personal {
+        return HeaderMeaning::Identifier;
+    }
+    // `Sales Rep`, `Assigned To`, `Name of Attendee`, `Middle Name`, `Attendee Names`. The last word
+    // decides, so `Customer Segment` and `User Count` are not people.
+    let names_people = (has("name") || has("names"))
+        && words.iter().any(|w| {
+            is_person_word(w)
+                || matches!(
+                    w.as_str(),
+                    "names"
+                        | "first"
+                        | "last"
+                        | "middle"
+                        | "maiden"
+                        | "given"
+                        | "full"
+                        | "legal"
+                        | "preferred"
+                        | "display"
+                )
+        });
+    if names_people
+        || is_person_word(last)
+        || matches!(joined.as_str(), "assigned_to" | "created_by")
+    {
+        return HeaderMeaning::Person;
+    }
+    HeaderMeaning::Other
 }
 
 fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
@@ -1097,7 +1322,9 @@ fn is_iso_date(s: &str) -> bool {
 
 /// Coarsen numeric bounds to clean order-of-magnitude buckets (`1, 2, 5 * 10^n`) so exact
 /// individual outliers (e.g. a single executive salary) are never exposed verbatim (`SG-004`).
-/// Returns `None` if coarsening would overflow finite `f64` range.
+/// A value that already sits on a bucket edge moves out one more step: `1500000` as the maximum
+/// would otherwise be released exactly. Returns `None` if coarsening would overflow finite `f64`
+/// range.
 fn coarsen_bound(value: f64, round_up: bool) -> Option<f64> {
     if !value.is_finite() {
         return None;
@@ -1111,10 +1338,14 @@ fn coarsen_bound(value: f64, round_up: bool) -> Option<f64> {
     if step <= 0.0 || !step.is_finite() {
         return None;
     }
-    let res = if round_up {
-        (value / step).ceil() * step
-    } else {
-        (value / step).floor() * step
+    let steps = value / step;
+    let nearest = steps.round();
+    let on_edge = (steps - nearest).abs() < 1e-9;
+    let res = match (round_up, on_edge) {
+        (true, true) => (nearest + 1.0) * step,
+        (false, true) => (nearest - 1.0) * step,
+        (true, false) => steps.ceil() * step,
+        (false, false) => steps.floor() * step,
     };
     if !res.is_finite() {
         None

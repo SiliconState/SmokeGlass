@@ -61,7 +61,7 @@ function parseStoredZip(bytes) {
   return entries;
 }
 
-test("WASM binary exposes zero filesystem or network imports (only minimal stdio/env/clock WASI imports)", async () => {
+test("WASM binary exposes zero filesystem or network imports (only minimal stdio/env/clock/random WASI imports)", async () => {
   const wasmPath = fileURLToPath(new URL("../wasm/smokeglass.wasm", import.meta.url));
   const bytes = await readFile(wasmPath);
   const mod = await compileSmokeglassModule();
@@ -76,6 +76,7 @@ test("WASM binary exposes zero filesystem or network imports (only minimal stdio
     "proc_exit",
     "clock_time_get",
     "sched_yield",
+    "random_get",
   ]);
   for (const imp of imports) {
     assert.equal(imp.module, "wasi_snapshot_preview1");

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "smokeglass": {
+      "command": "smokeglass",
+      "args": ["mcp"]
+    }
+  }
+}

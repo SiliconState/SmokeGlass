@@ -8,12 +8,14 @@
 //!    `os.system`/`os.exec`/`os.spawn`/`os.fork`, `ctypes.dlopen`, `sqlite3.enable_load_extension`,
 //!    `os.symlink`/`os.link`, `sqlite3.connect` outside the staged input/output dirs, and ALL
 //!    filesystem writes/mutations (including `open`, `os.open` flags, `PathLike`, `os.remove`,
-//!    `os.rename`, `os.chmod`, `os.truncate`) outside `SMOKEGLASS_OUTPUT_DIR` / `TMPDIR`.
+//!    `os.rename`, `os.chmod`, `os.truncate`) outside `SMOKEGLASS_OUTPUT_DIR` / `TMPDIR`, and file
+//!    reads or directory listings outside the sandbox and the Python installation.
 //! 3. **Sanitized Environment & Read-Only Staged Input**: clears parent env vars (so LLM API
 //!    keys and host credentials never enter the child process), stages a read-only (`0o400`) copy
 //!    of the private input file (using WAL-safe `VACUUM INTO` snapshots for SQLite), enforces an
 //!    execution timeout, caps captured stdout/stderr, and refuses symlinks when exporting outputs.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -22,6 +24,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use smokeglass_core::{LabelBook, LabelKind, find_placeholders};
 
 use crate::input::{
     InputFormat, LoadedTable, materialize_tables_to_sqlite, snapshot_sqlite_readonly,
@@ -91,8 +95,8 @@ pub struct ExecutionOutcome {
     pub stderr: String,
     pub isolation_mode: IsolationMode,
     /// Linux Landlock ABI version enforced on the sandboxed interpreter (kernel-level confinement
-    /// of filesystem writes to `SMOKEGLASS_OUTPUT_DIR`/`TMPDIR`, plus TCP bind/connect denial on
-    /// ABI >= 4), or `None` when Landlock was unavailable and only the Python hook applied.
+    /// of filesystem writes to `SMOKEGLASS_OUTPUT_DIR`/`TMPDIR` and reads to the sandbox and the
+    /// Python installation, no program execution, plus TCP bind/connect denial on ABI >= 4), or `None` when Landlock was unavailable and only the Python hook applied.
     pub landlock_abi: Option<u32>,
     pub exported_files: Vec<PathBuf>,
 }
@@ -187,34 +191,81 @@ fn probe_linux_net_namespace_mode() -> NetNamespaceSupport {
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
+/// Places that hold people's files on macOS. Reading their contents is denied except for the
+/// sandbox and the Python installation.
+const MACOS_PRIVATE_DIRS: [&str; 5] = [
+    "/Users",
+    "/Volumes",
+    "/private/tmp",
+    "/private/var/folders",
+    "/private/var/root",
+];
+
 /// Build the macOS Seatbelt (SBPL) profile applied through `sandbox-exec -p`: everything is
-/// allowed by default (Python must read its stdlib), then all network access, process forking,
-/// and filesystem writes are denied, except writes beneath `write_dirs` (the sandbox output and
-/// temp directories, given as canonical paths because Seatbelt matches resolved vnode paths) and
-/// `/dev/null`. Later SBPL rules take precedence over earlier ones. Returns `None` for paths
-/// that are not UTF-8 or contain control characters, so they can never break out of the quoted
-/// SBPL string.
+/// allowed by default, then all network access, process forking, and filesystem writes are denied,
+/// except writes beneath `write_dirs` (the sandbox output and temp directories, given as canonical
+/// paths because Seatbelt matches resolved vnode paths) and `/dev/null`. When `read_dirs` is not
+/// empty, reading file contents in `MACOS_PRIVATE_DIRS` is denied except beneath `read_dirs`. Later
+/// SBPL rules take precedence over earlier ones. Returns `None` for paths that are not UTF-8 or
+/// contain control characters, so they can never break out of the quoted SBPL string.
 #[must_use]
-pub fn macos_seatbelt_profile(write_dirs: &[&Path]) -> Option<String> {
-    let mut allow = String::new();
-    for dir in write_dirs {
-        let raw = dir.to_str()?;
-        if raw.is_empty() || raw.chars().any(char::is_control) {
-            return None;
+pub fn macos_seatbelt_profile(write_dirs: &[&Path], read_dirs: &[&Path]) -> Option<String> {
+    let subpaths = |dirs: &[&Path]| -> Option<String> {
+        let mut out = String::new();
+        for dir in dirs {
+            let raw = dir.to_str()?;
+            if raw.is_empty() || raw.chars().any(char::is_control) {
+                return None;
+            }
+            let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!(" (subpath \"{escaped}\")"));
         }
-        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-        allow.push_str(&format!(" (subpath \"{escaped}\")"));
+        Some(out)
+    };
+    let writable = subpaths(write_dirs)?;
+    let mut profile = format!(
+        "(version 1)\n(allow default)\n(deny network*)\n(deny process-fork)\n(deny file-write*)\n(allow file-write*{writable} (literal \"/dev/null\"))\n"
+    );
+    if !read_dirs.is_empty() {
+        let private = subpaths(&MACOS_PRIVATE_DIRS.map(Path::new))?;
+        let readable = subpaths(read_dirs)?;
+        profile.push_str(&format!(
+            "(deny file-read-data{private})\n(allow file-read-data{readable})\n"
+        ));
     }
-    Some(format!(
-        "(version 1)\n(allow default)\n(deny network*)\n(deny process-fork)\n(deny file-write*)\n(allow file-write*{allow} (literal \"/dev/null\"))\n"
-    ))
+    Some(profile)
+}
+
+/// Directories of the configured Python installation, so the Seatbelt read rules keep it working
+/// when it lives in a home directory (pyenv, conda, venv).
+fn python_install_dirs(python_bin: &str) -> Vec<PathBuf> {
+    let mut cmd = Command::new(python_bin);
+    cmd.args([
+        "-I",
+        "-c",
+        "import sys; print('\\n'.join({sys.prefix, sys.base_prefix, sys.exec_prefix}))",
+    ])
+    .env_clear()
+    .stdin(Stdio::null());
+    if let Ok(path_env) = std::env::var("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| fs::canonicalize(l).ok())
+        .collect()
 }
 
 /// Return the Seatbelt profile to use for this run, or `None` when `sandbox-exec` is missing,
 /// rejects the profile, or the configured Python cannot start under it (probed by running
 /// `python -I -c pass` inside the profile with the same `PATH`), so a profile or launcher problem
-/// can only ever fall back to the audit-hook layer instead of breaking execution.
-fn probe_macos_seatbelt(write_dirs: &[&Path], python_bin: &str) -> Option<String> {
+/// can only ever fall back to the audit-hook layer instead of breaking execution. Read rules are
+/// tried first and dropped if Python cannot start with them.
+fn probe_macos_seatbelt(root: &Path, write_dirs: &[&Path], python_bin: &str) -> Option<String> {
     if !cfg!(target_os = "macos") || !Path::new(SANDBOX_EXEC).exists() {
         return None;
     }
@@ -222,22 +273,29 @@ fn probe_macos_seatbelt(write_dirs: &[&Path], python_bin: &str) -> Option<String
         .iter()
         .map(|d| fs::canonicalize(d).ok())
         .collect::<Option<_>>()?;
-    let refs: Vec<&Path> = canonical.iter().map(PathBuf::as_path).collect();
-    let profile = macos_seatbelt_profile(&refs)?;
-    let mut probe = Command::new(SANDBOX_EXEC);
-    probe
-        .args(["-p", &profile, python_bin, "-I", "-c", "pass"])
-        .env_clear();
-    if let Ok(path_env) = std::env::var("PATH") {
-        probe.env("PATH", path_env);
-    }
-    let ok = probe
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    ok.then_some(profile)
+    let write_refs: Vec<&Path> = canonical.iter().map(PathBuf::as_path).collect();
+    let mut readable = python_install_dirs(python_bin);
+    readable.extend(fs::canonicalize(root).ok());
+    let read_refs: Vec<&Path> = readable.iter().map(PathBuf::as_path).collect();
+
+    [read_refs.as_slice(), &[]]
+        .into_iter()
+        .filter_map(|reads| macos_seatbelt_profile(&write_refs, reads))
+        .find(|profile| {
+            let mut probe = Command::new(SANDBOX_EXEC);
+            probe
+                .args(["-p", profile, python_bin, "-I", "-c", "pass"])
+                .env_clear();
+            if let Ok(path_env) = std::env::var("PATH") {
+                probe.env("PATH", path_env);
+            }
+            probe
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
 }
 
 /// Probe (once per process) whether `unshare --user --net` works on this host.
@@ -250,6 +308,9 @@ pub fn probe_linux_net_namespace() -> bool {
 #[derive(Debug, Clone)]
 pub struct OfflineRunner {
     config: RunnerConfig,
+    labels: LabelBook,
+    /// Column and table names, which may look like stand-ins without being any.
+    schema_names: BTreeSet<String>,
 }
 
 struct StagedSandboxInput {
@@ -262,7 +323,41 @@ struct StagedSandboxInput {
 impl OfflineRunner {
     #[must_use]
     pub fn new(config: RunnerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            labels: LabelBook::default(),
+            schema_names: BTreeSet::new(),
+        }
+    }
+
+    /// Swap the stand-ins of `labels` for their real values when a script runs.
+    #[must_use]
+    pub fn with_labels(mut self, labels: LabelBook, schema_names: BTreeSet<String>) -> Self {
+        self.labels = labels;
+        self.schema_names = schema_names;
+        self
+    }
+
+    /// Only the stand-ins this script mentions, so the sandbox holds no more than it needs.
+    fn labels_json(&self, script_source: &str) -> Result<String, serde_json::Error> {
+        let wanted = find_placeholders(&script_source.to_ascii_uppercase());
+        let labels: Vec<_> = self
+            .labels
+            .labels()
+            .iter()
+            .filter(|l| wanted.contains(&l.placeholder))
+            .map(|l| {
+                serde_json::json!({
+                    "placeholder": l.placeholder,
+                    "value": l.value,
+                    "number": l.kind == LabelKind::Number,
+                })
+            })
+            .collect();
+        serde_json::to_string(&serde_json::json!({
+            "labels": labels,
+            "names": self.schema_names,
+        }))
     }
 
     /// Execute `script_source` offline against a single local file inside a fresh restricted workspace.
@@ -335,51 +430,57 @@ impl OfflineRunner {
             );
         }
 
+        if tables.len() > 1 {
+            return self.execute_database(script_source, tables);
+        }
         self.execute_staged(script_source, |input_dir| {
-            if tables.len() == 1 {
-                // Single table: materialize clean UTF-8 CSV (no workbook/PDF metadata, normalized
-                // delimiter, deduplicated/sanitized headers matching the envelope).
-                let staged_csv = input_dir.join("extracted_table.csv");
-                write_table_as_csv(&first.raw, &staged_csv).map_err(|e| {
-                    RunnerError::WorkspaceIo {
-                        context: "materialize extracted table to sandbox CSV",
-                        source: std::io::Error::other(e.to_string()),
-                    }
-                })?;
-                Ok(StagedSandboxInput {
-                    input_path: staged_csv,
-                    runtime_format: InputFormat::Csv,
-                    sqlite_table: None,
-                    tables_json: None,
-                })
-            } else {
-                // Multi-table workspace: materialize all tables into a single read-only SQLite DB
-                // so stdlib Python `sqlite3` executes multi-table JOINs offline.
-                let staged_db = input_dir.join("workspace.db");
-                let sql_names = materialize_tables_to_sqlite(tables, &staged_db).map_err(|e| {
-                    RunnerError::WorkspaceIo {
-                        context: "materialize multi-table workspace to SQLite",
-                        source: std::io::Error::other(e.to_string()),
-                    }
-                })?;
-                let mapping: Vec<serde_json::Value> = tables
-                    .iter()
-                    .zip(sql_names.iter())
-                    .map(|(tbl, sql_name)| {
-                        serde_json::json!({
-                            "table_name": tbl.table_name,
-                            "sql_table": sql_name,
-                        })
+            // Single table: materialize clean UTF-8 CSV (no workbook/PDF metadata, normalized
+            // delimiter, deduplicated/sanitized headers matching the envelope).
+            let staged_csv = input_dir.join("extracted_table.csv");
+            write_table_as_csv(&first.raw, &staged_csv).map_err(|e| RunnerError::WorkspaceIo {
+                context: "materialize extracted table to sandbox CSV",
+                source: std::io::Error::other(e.to_string()),
+            })?;
+            Ok(StagedSandboxInput {
+                input_path: staged_csv,
+                runtime_format: InputFormat::Csv,
+                sqlite_table: None,
+                tables_json: None,
+            })
+        })
+    }
+
+    /// Execute `script_source` offline against a read-only SQLite database holding ALL `tables`, so
+    /// stdlib Python `sqlite3` can join them.
+    pub fn execute_database(
+        &self,
+        script_source: &str,
+        tables: &[LoadedTable],
+    ) -> Result<ExecutionOutcome, RunnerError> {
+        self.execute_staged(script_source, |input_dir| {
+            let staged_db = input_dir.join("workspace.db");
+            let sql_names = materialize_tables_to_sqlite(tables, &staged_db).map_err(|e| {
+                RunnerError::WorkspaceIo {
+                    context: "materialize multi-table workspace to SQLite",
+                    source: std::io::Error::other(e.to_string()),
+                }
+            })?;
+            let mapping: Vec<serde_json::Value> = tables
+                .iter()
+                .zip(sql_names.iter())
+                .map(|(tbl, sql_name)| {
+                    serde_json::json!({
+                        "table_name": tbl.table_name,
+                        "sql_table": sql_name,
                     })
-                    .collect();
-                let tables_json = serde_json::to_string(&mapping).ok();
-                Ok(StagedSandboxInput {
-                    input_path: staged_db,
-                    runtime_format: InputFormat::Sqlite,
-                    sqlite_table: sql_names.first().cloned(),
-                    tables_json,
                 })
-            }
+                .collect();
+            Ok(StagedSandboxInput {
+                input_path: staged_db,
+                runtime_format: InputFormat::Sqlite,
+                sqlite_table: sql_names.first().cloned(),
+                tables_json: serde_json::to_string(&mapping).ok(),
+            })
         })
     }
 
@@ -419,6 +520,7 @@ impl OfflineRunner {
         let seatbelt_profile =
             if self.config.os_isolation && netns_mode == NetNamespaceSupport::Unavailable {
                 probe_macos_seatbelt(
+                    root,
                     &[output_dir.as_path(), tmp_dir.as_path()],
                     &self.config.python_bin,
                 )
@@ -445,11 +547,28 @@ impl OfflineRunner {
             context: "write sitecustomize.py sandbox guard",
             source,
         })?;
-        let script_path = root.join("analysis.py");
-        fs::write(&script_path, script_source).map_err(|source| RunnerError::WorkspaceIo {
-            context: "write analysis.py script",
-            source,
-        })?;
+        let labels_json =
+            self.labels_json(script_source)
+                .map_err(|e| RunnerError::WorkspaceIo {
+                    context: "serialize private labels",
+                    source: std::io::Error::other(e.to_string()),
+                })?;
+        let launcher_path = site_dir.join("launcher.py");
+        for (path, text, context) in [
+            (
+                root.join("analysis.py"),
+                script_source,
+                "write analysis.py script",
+            ),
+            (launcher_path.clone(), LAUNCHER_PY, "write script launcher"),
+            (
+                site_dir.join("labels.json"),
+                labels_json.as_str(),
+                "write private labels",
+            ),
+        ] {
+            fs::write(path, text).map_err(|source| RunnerError::WorkspaceIo { context, source })?;
+        }
 
         let (program, mut cmd) = match netns_mode {
             NetNamespaceSupport::MapCurrentUser => {
@@ -462,25 +581,25 @@ impl OfflineRunner {
                     &self.config.python_bin,
                     "-s",
                 ]);
-                c.arg(&script_path);
+                c.arg(&launcher_path);
                 ("unshare".to_owned(), c)
             }
             NetNamespaceSupport::UserOnly => {
                 let mut c = Command::new("unshare");
                 c.args(["--user", "--net", "--", &self.config.python_bin, "-s"]);
-                c.arg(&script_path);
+                c.arg(&launcher_path);
                 ("unshare".to_owned(), c)
             }
             NetNamespaceSupport::Unavailable => {
                 if let Some(profile) = &seatbelt_profile {
                     let mut c = Command::new(SANDBOX_EXEC);
                     c.args(["-p", profile.as_str(), &self.config.python_bin, "-s"]);
-                    c.arg(&script_path);
+                    c.arg(&launcher_path);
                     (SANDBOX_EXEC.to_owned(), c)
                 } else {
                     let mut c = Command::new(&self.config.python_bin);
                     c.arg("-s");
-                    c.arg(&script_path);
+                    c.arg(&launcher_path);
                     (self.config.python_bin.clone(), c)
                 }
             }
@@ -723,429 +842,13 @@ fn export_safe_output_files(
 /// pass `dir_fd` to write/delete syscalls, open SQLite DBs outside the sandbox (including percent-
 /// encoded `file:` URI traversal), or write/modify/delete files outside `SMOKEGLASS_OUTPUT_DIR`/
 /// `TMPDIR` fails closed with `PermissionError`.
+const SITECUSTOMIZE_PY: &str = include_str!("sandbox/sitecustomize.py");
+
 /// File (inside the sandbox `site` dir) where the bootstrap records the enforced Landlock ABI.
 const LANDLOCK_STATUS_FILE: &str = "landlock_status";
 
-const SITECUSTOMIZE_PY: &str = r##"
-def _apply_smokeglass_landlock():
-    """Kernel-level confinement via Linux Landlock (DEF-19), applied BEFORE the audit hook blocks
-    ctypes. Restricts every filesystem write/create/delete/rename/truncate (including writes made
-    from C code such as SQLite `ATTACH` / `VACUUM INTO`, even after Python-level guards are
-    bypassed) to SMOKEGLASS_OUTPUT_DIR and TMPDIR, and on ABI >= 4 denies all TCP bind/connect.
-    Best effort: returns the enforced ABI, or 0 when Landlock is unavailable."""
-    import os
-    import sys
-
-    if not sys.platform.startswith("linux") or os.environ.get("SMOKEGLASS_OS_ISOLATION") == "0":
-        return 0
-    roots = [
-        p
-        for p in (os.environ.get("SMOKEGLASS_OUTPUT_DIR", ""), os.environ.get("TMPDIR", ""))
-        if p and os.path.isdir(p)
-    ]
-    if not roots:
-        return 0
-    status_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "landlock_status")
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        syscall = libc.syscall
-        syscall.restype = ctypes.c_long
-        prctl = libc.prctl
-    except Exception:
-        return 0
-
-    nr_create, nr_add_rule, nr_restrict = 444, 445, 446  # same on x86_64 and aarch64
-    abi = syscall(nr_create, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
-    if abi < 1:
-        return 0
-
-    write_file, remove_dir, remove_file = 1 << 1, 1 << 4, 1 << 5
-    make_kinds = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)
-    refer, truncate = 1 << 13, 1 << 14
-    dir_rights = write_file | remove_dir | remove_file | make_kinds
-    file_rights = write_file
-    if abi >= 2:
-        dir_rights |= refer
-    if abi >= 3:
-        dir_rights |= truncate
-        file_rights |= truncate
-    net_rights = (1 << 0) | (1 << 1) if abi >= 4 else 0  # BIND_TCP | CONNECT_TCP
-
-    class _RulesetAttr(ctypes.Structure):
-        _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64)]
-
-    class _PathBeneathAttr(ctypes.Structure):
-        _pack_ = 1
-        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
-
-    attr = _RulesetAttr(dir_rights, net_rights)
-    attr_size = ctypes.sizeof(_RulesetAttr) if abi >= 4 else 8
-    ruleset_fd = syscall(nr_create, ctypes.byref(attr), ctypes.c_size_t(attr_size), ctypes.c_uint32(0))
-    if ruleset_fd < 0:
-        return 0
-    status_fd = -1
-    try:
-        for root in roots + ["/dev/null"]:
-            try:
-                fd = os.open(root, os.O_PATH | os.O_CLOEXEC)
-            except OSError:
-                continue
-            try:
-                rule = _PathBeneathAttr(dir_rights if os.path.isdir(root) else file_rights, fd)
-                if syscall(nr_add_rule, ctypes.c_int(ruleset_fd), ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
-                    return 0
-            finally:
-                os.close(fd)
-        # Open the status file BEFORE restricting: afterwards the site dir is no longer writable,
-        # so the sandboxed script cannot forge it.
-        try:
-            status_fd = os.open(status_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
-        except OSError:
-            status_fd = -1
-        if prctl(ctypes.c_int(38), ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
-            return 0  # PR_SET_NO_NEW_PRIVS
-        if syscall(nr_restrict, ctypes.c_int(ruleset_fd), ctypes.c_uint32(0)) != 0:
-            return 0
-        if status_fd >= 0:
-            os.write(status_fd, str(int(abi)).encode("ascii"))
-        return int(abi)
-    finally:
-        if status_fd >= 0:
-            os.close(status_fd)
-        os.close(ruleset_fd)
-
-
-try:
-    _apply_smokeglass_landlock()
-except Exception:
-    pass
-del _apply_smokeglass_landlock
-
-
-def _install_smokeglass_sandbox():
-    import os
-    import socket
-    import sys
-    from urllib.parse import unquote as _unquote
-
-    _realpath = os.path.realpath
-    _fsdecode = os.fsdecode
-    _fspath = os.fspath
-    _sep = os.sep
-    _PathLike = os.PathLike
-    _PermissionError = PermissionError
-    _isinstance = isinstance
-    _str = str
-    _bytes = bytes
-    _int = int
-    _len = len
-    _any = any
-    _orig_os_open = os.open
-
-    def _deny_network(*_args, **_kwargs):
-        raise _PermissionError("smokeglass offline sandbox: network access is disabled")
-
-    # 1. Direct socket API replacements: keep `socket.socket` as a real subclass so stdlib
-    # modules (`ssl`, `http.client`, `urllib.request`) import cleanly without TypeError (DEF-23)
-    # while instantiating any socket still fails closed with PermissionError.
-    _orig_socket_cls = socket.socket
-
-    class _BlockedSocket(_orig_socket_cls):
-        def __new__(cls, *_args, **_kwargs):
-            raise _PermissionError("smokeglass offline sandbox: network access is disabled")
-
-        def __init__(self, *_args, **_kwargs):
-            raise _PermissionError("smokeglass offline sandbox: network access is disabled")
-
-    socket.socket = _BlockedSocket
-    socket.create_connection = _deny_network
-    socket.create_server = _deny_network
-    socket.getaddrinfo = _deny_network
-    socket.gethostbyname = _deny_network
-    socket.gethostbyname_ex = _deny_network
-    socket.gethostbyaddr = _deny_network
-    socket.getfqdn = _deny_network
-    socket.fromfd = _deny_network
-    if hasattr(socket, "socketpair"):
-        socket.socketpair = _deny_network
-
-    # 1b. Harden SQLite connections against `ATTACH DATABASE` / `DETACH` escapes (DEF-19),
-    # which emit no CPython audit event on their own. Enforce BOTH `SQLITE_LIMIT_ATTACHED = 0`
-    # and an irremovable SQLite authorizer denying SQLITE_ATTACH / SQLITE_DETACH.
-    _orig_sqlite_conn_cls = None
-    _guarded_sqlite_conn_cls = None
-    _orig_set_authorizer = None
-    _orig_setlimit = None
-    _sqlite_connect_depth = [0]
-    _SQLITE_ATTACH = 24
-    _SQLITE_DETACH = 25
-    _SQLITE_DENY = 1
-    _SQLITE_OK = 0
-    _SQLITE_LIMIT_ATTACHED = 7
-
-    def _sqlite_authorizer(action, _arg1, _arg2, _dbname, _source):
-        if action == _SQLITE_ATTACH or action == _SQLITE_DETACH:
-            return _SQLITE_DENY
-        return _SQLITE_OK
-
-    try:
-        import sqlite3 as _sqlite3
-        import _sqlite3 as _raw_sqlite3
-
-        _orig_sqlite_conn_cls = _sqlite3.Connection
-        _orig_sqlite_connect = _sqlite3.connect
-        _orig_set_authorizer = _orig_sqlite_conn_cls.set_authorizer
-        _orig_setlimit = getattr(_orig_sqlite_conn_cls, "setlimit", None)
-        _SQLITE_ATTACH = getattr(_sqlite3, "SQLITE_ATTACH", 24)
-        _SQLITE_DETACH = getattr(_sqlite3, "SQLITE_DETACH", 25)
-        _SQLITE_DENY = getattr(_sqlite3, "SQLITE_DENY", 1)
-        _SQLITE_OK = getattr(_sqlite3, "SQLITE_OK", 0)
-        _SQLITE_LIMIT_ATTACHED = getattr(_sqlite3, "SQLITE_LIMIT_ATTACHED", 7)
-
-        def _lock_sqlite_connection(conn):
-            _orig_set_authorizer(conn, _sqlite_authorizer)
-            if _orig_setlimit is not None:
-                _orig_setlimit(conn, _SQLITE_LIMIT_ATTACHED, 0)
-
-        class _GuardedSqliteConnection(_orig_sqlite_conn_cls):
-            def __init__(self, *args, **kwargs):
-                _orig_sqlite_conn_cls.__init__(self, *args, **kwargs)
-                _lock_sqlite_connection(self)
-
-            def set_authorizer(self, *_args, **_kwargs):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: modifying sqlite3 authorizer is disabled"
-                )
-
-            def setlimit(self, category, limit=-1):
-                if category == _SQLITE_LIMIT_ATTACHED and limit != 0:
-                    raise _PermissionError(
-                        "smokeglass offline sandbox: enabling SQLITE_LIMIT_ATTACHED is disabled"
-                    )
-                if _orig_setlimit is None:
-                    raise AttributeError("setlimit is unavailable")
-                return _orig_setlimit(self, category, limit)
-
-        _guarded_sqlite_conn_cls = _GuardedSqliteConnection
-
-        def _guarded_sqlite_connect(*args, **kwargs):
-            _sqlite_connect_depth[0] += 1
-            try:
-                factory = kwargs.get("factory")
-                if _len(args) < 6 and (
-                    factory is None
-                    or factory is _orig_sqlite_conn_cls
-                    or factory is _GuardedSqliteConnection
-                ):
-                    kwargs["factory"] = _GuardedSqliteConnection
-                    return _orig_sqlite_connect(*args, **kwargs)
-                conn = _orig_sqlite_connect(*args, **kwargs)
-                _lock_sqlite_connection(conn)
-                return conn
-            finally:
-                _sqlite_connect_depth[0] -= 1
-
-        _sqlite3.Connection = _GuardedSqliteConnection
-        _sqlite3.connect = _guarded_sqlite_connect
-        _raw_sqlite3.Connection = _GuardedSqliteConnection
-        _raw_sqlite3.connect = _guarded_sqlite_connect
-    except Exception:
-        pass
-
-    # 2. Capture allowed roots & staged input path inside immutable closure locals.
-    _allowed_write_roots = tuple(
-        _realpath(p)
-        for p in (os.environ.get("SMOKEGLASS_OUTPUT_DIR", ""), os.environ.get("TMPDIR", ""))
-        if p
-    )
-    _staged_input_path = (
-        _realpath(os.environ["SMOKEGLASS_INPUT_PATH"])
-        if os.environ.get("SMOKEGLASS_INPUT_PATH")
-        else ""
-    )
-
-    _write_os_flags = (
-        getattr(os, "O_WRONLY", 0)
-        | getattr(os, "O_RDWR", 0)
-        | getattr(os, "O_CREAT", 0)
-        | getattr(os, "O_APPEND", 0)
-        | getattr(os, "O_TRUNC", 0)
-        | getattr(os, "O_TMPFILE", 0)
-    )
-
-    # Reject `os.open(..., dir_fd=dfd)` with write flags since CPython's `open` audit event
-    # does not pass `dir_fd`.
-    def _guarded_os_open(path, flags, mode=0o777, *, dir_fd=None):
-        if dir_fd is not None and (_isinstance(flags, _int) and (flags & _write_os_flags)):
-            raise _PermissionError(
-                "smokeglass offline sandbox: os.open write with dir_fd is disabled"
-            )
-        return _orig_os_open(path, flags, mode, dir_fd=dir_fd)
-
-    os.open = _guarded_os_open
-
-    _blocked_prefixes = (
-        "socket.",
-        "urllib.",
-        "http.client.",
-        "ftplib.",
-        "smtplib.",
-        "imaplib.",
-        "poplib.",
-        "nntplib.",
-        "telnetlib.",
-        "subprocess.",
-        "ctypes.",
-        "webbrowser.",
-        "pty.",
-    )
-
-    _blocked_exact = frozenset((
-        "os.system",
-        "os.posix_spawn",
-        "os.spawn",
-        "os.exec",
-        "os.fork",
-        "os.forkpty",
-        "os.kill",
-        "os.symlink",
-        "os.link",
-        "sqlite3.enable_load_extension",
-    ))
-
-    # Events whose args[0] is target path and args[-1] is `dir_fd` (-1 when unused).
-    _write_path_events_with_dirfd = frozenset((
-        "os.remove",
-        "os.rmdir",
-        "os.mkdir",
-        "os.chmod",
-        "os.chown",
-    ))
-
-    def _decode_path(path_val):
-        if _isinstance(path_val, _str):
-            return path_val
-        if _isinstance(path_val, _bytes):
-            return _fsdecode(path_val)
-        if _isinstance(path_val, _PathLike):
-            raw = _fspath(path_val)
-            return raw if _isinstance(raw, _str) else _fsdecode(raw)
-        return None
-
-    def _is_within_allowed_write_root(path_val):
-        try:
-            if _isinstance(path_val, _int):
-                return True
-            path_str = _decode_path(path_val)
-            if path_str is None:
-                return False
-            if path_str == "/dev/null":
-                return True
-            resolved = _realpath(path_str)
-            for root in _allowed_write_roots:
-                if resolved == root or resolved.startswith(root + _sep):
-                    return True
-            return False
-        except Exception:
-            return False
-
-    def _is_allowed_sqlite_target(db_arg):
-        try:
-            db_str = _decode_path(db_arg)
-            if db_str is None:
-                return False
-            if db_str in ("", ":memory:"):
-                return True
-            # Handle SQLite URI syntax: `file:/path/to/db?mode=ro` (decoding %XX before realpath).
-            candidate = db_str
-            if candidate.startswith("file:"):
-                raw_uri_path = candidate[5:].split("?", 1)[0].split("#", 1)[0]
-                if raw_uri_path.startswith("//"):
-                    # Only allow empty authority (`file:///abs/path`) or `file://localhost/abs/path`.
-                    after_slashes = raw_uri_path[2:]
-                    if after_slashes.startswith("/"):
-                        raw_uri_path = after_slashes
-                    elif after_slashes.startswith("localhost/"):
-                        raw_uri_path = after_slashes[len("localhost"):]
-                    else:
-                        return False
-                candidate = _unquote(raw_uri_path)
-                if candidate in ("", ":memory:"):
-                    return True
-            resolved = _realpath(candidate)
-            if _staged_input_path and resolved == _staged_input_path:
-                return True
-            for root in _allowed_write_roots:
-                if resolved == root or resolved.startswith(root + _sep):
-                    return True
-            return False
-        except Exception:
-            return False
-
-    def _smokeglass_audit_hook(event, args):
-        if event in _blocked_exact or event.startswith(_blocked_prefixes):
-            raise _PermissionError(f"smokeglass offline sandbox: blocked audit event `{event}`")
-        if event == "open" and _len(args) >= 3:
-            path_val, mode, flags = args[0], args[1], args[2]
-            is_write = False
-            if mode is not None:
-                mode_str = _str(mode)
-                if _any(flag in mode_str for flag in ("w", "a", "x", "+")):
-                    is_write = True
-            elif _isinstance(flags, _int) and (flags & _write_os_flags):
-                is_write = True
-            if is_write and not _is_within_allowed_write_root(path_val):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: file writes outside SMOKEGLASS_OUTPUT_DIR are disabled"
-                )
-        elif event in _write_path_events_with_dirfd and _len(args) >= 1:
-            if _len(args) >= 2 and _isinstance(args[-1], _int) and args[-1] != -1:
-                raise _PermissionError(
-                    f"smokeglass offline sandbox: `{event}` with dir_fd is disabled"
-                )
-            if not _is_within_allowed_write_root(args[0]):
-                raise _PermissionError(
-                    f"smokeglass offline sandbox: `{event}` outside SMOKEGLASS_OUTPUT_DIR is disabled"
-                )
-        elif event == "os.truncate" and _len(args) >= 1:
-            if not _is_within_allowed_write_root(args[0]):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: `os.truncate` outside SMOKEGLASS_OUTPUT_DIR is disabled"
-                )
-        elif event == "os.rename" and _len(args) >= 2:
-            if (
-                (_len(args) >= 3 and _isinstance(args[2], _int) and args[2] != -1)
-                or (_len(args) >= 4 and _isinstance(args[3], _int) and args[3] != -1)
-            ):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: `os.rename` with dir_fd is disabled"
-                )
-            if not (_is_within_allowed_write_root(args[0]) and _is_within_allowed_write_root(args[1])):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: `os.rename` outside SMOKEGLASS_OUTPUT_DIR is disabled"
-                )
-        elif event == "sqlite3.connect" and _len(args) >= 1:
-            if not _is_allowed_sqlite_target(args[0]):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: sqlite3.connect outside staged input/output dirs is disabled"
-                )
-        elif event == "sqlite3.connect/handle" and _len(args) >= 1:
-            if (
-                _guarded_sqlite_conn_cls is not None
-                and _sqlite_connect_depth[0] <= 0
-                and not _isinstance(args[0], _guarded_sqlite_conn_cls)
-            ):
-                raise _PermissionError(
-                    "smokeglass offline sandbox: direct unguarded sqlite3.Connection creation is disabled"
-                )
-
-    sys.addaudithook(_smokeglass_audit_hook)
-
-_install_smokeglass_sandbox()
-del _install_smokeglass_sandbox
-"##;
+/// Launcher that swaps private stand-ins for real values inside the parsed script, then runs it.
+const LAUNCHER_PY: &str = include_str!("sandbox/launcher.py");
 
 #[cfg(test)]
 mod tests {
@@ -1176,7 +879,8 @@ mod tests {
     fn macos_seatbelt_profile_denies_network_fork_and_foreign_writes_with_safe_quoting() {
         let out = Path::new("/private/var/folders/ab/T/smokeglass-sandbox-x/output");
         let tmp = Path::new("/private/var/folders/ab/T/smokeglass-sandbox-x/tmp");
-        let profile = macos_seatbelt_profile(&[out, tmp]).unwrap_or_default();
+        let root = Path::new("/private/var/folders/ab/T/smokeglass-sandbox-x");
+        let profile = macos_seatbelt_profile(&[out, tmp], &[root]).unwrap_or_default();
         assert!(profile.starts_with("(version 1)\n(allow default)\n"));
         assert!(profile.contains("(deny network*)"));
         assert!(profile.contains("(deny process-fork)"));
@@ -1192,12 +896,21 @@ mod tests {
         );
         assert!(profile.contains("(literal \"/dev/null\")"));
 
+        // Reading people's files is denied first, then the sandbox is allowed again.
+        let deny = profile.find("(deny file-read-data (subpath \"/Users\")");
+        let allow = profile.find(
+            "(allow file-read-data (subpath \"/private/var/folders/ab/T/smokeglass-sandbox-x\"))",
+        );
+        assert!(deny.is_some() && deny < allow, "{profile}");
+        let without = macos_seatbelt_profile(&[out, tmp], &[]).unwrap_or_default();
+        assert!(!without.contains("file-read-data"));
+
         // Quotes and backslashes are escaped; control characters are refused outright.
-        let quoted = macos_seatbelt_profile(&[Path::new("/tmp/a\"b\\c")]).unwrap_or_default();
+        let quoted = macos_seatbelt_profile(&[Path::new("/tmp/a\"b\\c")], &[]).unwrap_or_default();
         assert!(
             quoted.contains("(subpath \"/tmp/a\\\"b\\\\c\")"),
             "{quoted}"
         );
-        assert!(macos_seatbelt_profile(&[Path::new("/tmp/evil\n(allow network*)")]).is_none());
+        assert!(macos_seatbelt_profile(&[Path::new("/tmp/evil\n(allow network*)")], &[]).is_none());
     }
 }

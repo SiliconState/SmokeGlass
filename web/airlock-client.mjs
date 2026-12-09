@@ -29,6 +29,8 @@ export class AirlockClient {
     /** Last tables and context cells sent, replayed into a restarted worker. */
     this.tables = [];
     this.contextCells = [];
+    /** Last label book seen, so a restarted worker keeps the meaning of every stand-in. */
+    this.labels = [];
     /** @type {"worker" | "main-thread"} */
     this.mode = "main-thread";
     /** True once the initial worker (or fallback) is up; later crashes trigger recovery. */
@@ -62,7 +64,7 @@ export class AirlockClient {
   fallBackToMainThread() {
     if (this.local) return;
     this.local = new AirlockSession(new SmokeglassWasm(this.module));
-    this.local.setTables(this.tables, this.contextCells);
+    this.local.setTables(this.tables, this.contextCells, this.labels);
     this.mode = "main-thread";
   }
 
@@ -108,7 +110,7 @@ export class AirlockClient {
     const ready = [this.post("init", [this.module], { restartOnTimeout: false, timeoutMs: 15_000 })];
     if (this.tables.length > 0) {
       ready.push(
-        this.post("setTables", [this.tables, this.contextCells], {
+        this.post("setTables", [this.tables, this.contextCells, this.labels], {
           restartOnTimeout: false,
           timeoutMs: 15_000,
         }),
@@ -170,9 +172,18 @@ export class AirlockClient {
    * @param {string[]} [contextCells] private text that stays guarded but is not a table
    */
   setTables(tables, contextCells = []) {
-    this.tables = (tables || []).map((t) => ({ name: t.name, format: t.format, content: t.content }));
+    const next = (tables || []).map((t) => ({ name: t.name, format: t.format, content: t.content }));
+    // A stand-in holds a real value of the file it came from. When that file goes or changes,
+    // its stand-ins go with it. Those of the files that stay keep their numbers.
+    const unchanged = new Set(
+      next
+        .filter((t) => this.tables.some((old) => old.name === t.name && old.content === t.content))
+        .map((t) => t.name),
+    );
+    this.labels = this.labels.filter((label) => unchanged.has(label.table));
+    this.tables = next;
     this.contextCells = [...(contextCells || [])];
-    return this.call("setTables", [this.tables, this.contextCells]);
+    return this.call("setTables", [this.tables, this.contextCells, this.labels]);
   }
 
   /**
@@ -200,8 +211,34 @@ export class AirlockClient {
     return this.call("parseTables", [tables]);
   }
 
-  profile(opts = {}) {
-    return this.call("profile", [opts]);
+  /**
+   * Read an Excel or OpenDocument workbook into CSV text, one per visible sheet.
+   * @param {Uint8Array} bytes
+   */
+  readWorkbook(bytes) {
+    return this.call("readWorkbook", [bytes]);
+  }
+
+  async profile(opts = {}) {
+    return this.callForLabels("profile", [opts]);
+  }
+
+  /** Replace private values in `texts` with stand-ins. */
+  async mask(texts, opts = {}) {
+    return this.callForLabels("mask", [texts, opts]);
+  }
+
+  /** Labels hold real values, so an answer that arrives after its tables are gone must not restore them. */
+  async callForLabels(method, args) {
+    const { tables } = this;
+    const res = await this.call(method, args);
+    if (tables === this.tables) this.labels = res.labels;
+    return res;
+  }
+
+  /** Build the system and user prompt around an already masked question. */
+  sqlPrompt(params) {
+    return this.call("sqlPrompt", [params]);
   }
 
   inspect(payload, opts = {}) {

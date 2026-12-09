@@ -7,11 +7,11 @@
  *    `RTCPeerConnection`, `navigator.sendBeacon`) before receiving any private data.
  * 2. Executes strictly read-only analytical SQL (`sql-engine.mjs`) with zero `eval()` /
  *    `new Function()` and zero filesystem/network access.
- * 3. Returns only query outputs or structured error strings (which the main thread scrubs
- *    via `smokeglass.wasm` `scrub_traceback` before any bounded repair turn).
+ * 3. Failures return two texts: `error` for the user's own screen, and `shareable`, which is built
+ *    without looking at any cell and is the only one a repair turn may send.
  */
 
-import { executeSqlQuery, rowsToCsv } from "./sql-engine.mjs";
+import { executeSqlQuery, rowsToCsv, shareableFailure } from "./sql-engine.mjs";
 import { lockdownWorkerGlobals, probeNetworkLockdown } from "./worker-lockdown.mjs";
 
 export { lockdownWorkerGlobals, probeNetworkLockdown };
@@ -37,7 +37,9 @@ if (isWorkerContext) {
     if (type === "execute_sql") {
       const started = performance.now();
       try {
-        const result = executeSqlQuery(String(msg.sql || ""), msg.tables || []);
+        const result = executeSqlQuery(String(msg.sql || ""), msg.tables || [], {
+          privateLabels: msg.privateLabels || [],
+        });
         const csv = rowsToCsv(result.headers, result.rows);
         const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
         self.postMessage({
@@ -57,6 +59,7 @@ if (isWorkerContext) {
           id,
           ok: false,
           error: err && err.message ? err.message : String(err),
+          shareable: shareableFailure(err),
           elapsedMs,
           lockedDown: true,
         });

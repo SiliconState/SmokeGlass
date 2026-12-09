@@ -8,10 +8,15 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::formats::{
+    Ymd, cell_number, parse_formatted_number, parse_non_iso_dates, writes_decimal_comma,
+};
 use crate::profile::{
     ColumnProfile, ColumnType, RawTable, TableProfile, allowed_category_set,
     looks_like_numeric_secret,
 };
+use crate::prompts::is_always_sent;
+use crate::vocab::{header_words, is_ordinary_header, is_public_label, label_words_text};
 
 /// Schema discriminator for append-only egress audit logs (`SPEC.md` §4).
 pub const EGRESS_LOG_SCHEMA: &str = "smokeglass-egress-log-v1";
@@ -188,10 +193,36 @@ struct IndexedToken {
     column_name: Arc<str>,
 }
 
+impl IndexedToken {
+    fn new(raw: String, boundary_only: bool, column_index: usize, column_name: Arc<str>) -> Self {
+        let folded = fold_unicode_canonical(&raw);
+        // The punctuation-free form finds spaced-out names (`B o b M o r a l e s`). Plain decimals have
+        // none, because `12345.67` must not collapse into the unrelated integer `1234567`. Neither do
+        // whole-word tokens, because it is looked for inside longer words.
+        let compact_folded = if !boundary_only && folded.chars().any(char::is_alphabetic) {
+            strip_non_alnum(&folded)
+        } else {
+            String::new()
+        };
+        Self {
+            lower: raw.to_ascii_lowercase(),
+            raw,
+            folded,
+            compact_folded,
+            boundary_only,
+            column_index,
+            column_name,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct NumericToken {
+    /// Without its sign: `-1812.50` in the file is `1812.50` in "who owes 1812.50?".
     value: f64,
     trunc_int: Option<i64>,
+    /// The cell was read with a decimal comma (`5.000 €`), so text written that way is read that way.
+    decimal_comma: bool,
     column_index: usize,
     column_name: Arc<str>,
     token_len: usize,
@@ -210,6 +241,8 @@ struct DateReformatToken {
     /// `(year, month, day)`; textual reformats are generated lazily at inspect time ONLY when the
     /// payload contains the year, keeping gate construction cheap for large date columns.
     date: (u16, u8, u8),
+    /// The cell itself is exactly `YYYY-MM-DD`, so the ISO form is already a raw token.
+    is_iso_cell: bool,
     column_index: usize,
     column_name: Arc<str>,
     token_len: usize,
@@ -231,23 +264,25 @@ pub struct AirlockGateSnapshot {
     columns: Vec<(usize, String)>,
     /// `(raw value, column ref, word-boundary-only)`, already sorted longest-first.
     tokens: Vec<(String, u32, bool)>,
-    /// `(value, truncated integer part, column ref, token byte length)`.
-    numeric: Vec<(f64, Option<i64>, u32, usize)>,
+    /// `(absolute value, truncated integer part, column ref, token byte length, read with a decimal
+    /// comma)`.
+    numeric: Vec<(f64, Option<i64>, u32, usize, bool)>,
     allowed_numeric: Vec<f64>,
     /// `(digit skeleton, column ref, token byte length)`.
     digits: Vec<(String, u32, usize)>,
-    /// `((year, month, day), column ref, token byte length)`.
-    dates: Vec<((u16, u8, u8), u32, usize)>,
+    /// `((year, month, day), cell is plain ISO, column ref, token byte length)`.
+    dates: Vec<(Ymd, bool, u32, usize)>,
     /// `(folded sub-token, column ref)`.
     sub_tokens: Vec<(String, u32)>,
     total_non_empty_cells: usize,
-    eligible_cells: usize,
-    indexed_cells: usize,
+    private_rows: usize,
+    guarded_rows: usize,
+    unguarded_columns: Vec<String>,
 }
 
 impl AirlockGateSnapshot {
     /// Snapshot format version; bump whenever the indexing rules or layout change.
-    pub const VERSION: u32 = 2;
+    pub const VERSION: u32 = 5;
 }
 
 /// Mechanically verifiable outbound scanner blocking raw, reformatted, or encoded private cell leakage.
@@ -256,6 +291,8 @@ pub struct AirlockGate {
     tokens: Vec<IndexedToken>,
     /// Numeric tokens sorted ascending by `value` for `O(log n)` reformat lookups.
     numeric_tokens: Vec<NumericToken>,
+    /// Some numeric token was read with a decimal comma, so outbound text is read that way as well.
+    reads_decimal_comma: bool,
     /// Truncated integer part -> index into `numeric_tokens` (first occurrence).
     numeric_trunc_index: BTreeMap<i64, usize>,
     allowed_numeric_values: Vec<f64>,
@@ -263,12 +300,13 @@ pub struct AirlockGate {
     date_reformats: Vec<DateReformatToken>,
     sub_tokens: Vec<SubToken>,
     total_non_empty_cells: usize,
-    /// Table cells that hold potentially private text: non-empty and not an approved
-    /// k-anonymous category, approved coarse bound, or structural keyword.
-    eligible_cells: usize,
-    /// Eligible table cells that met the raw-token index threshold. Header tokens and merged
+    /// Rows with at least one potentially private cell: non-empty and not public (`PublicValues`).
+    private_rows: usize,
+    /// Of those, rows with at least one cell long enough to index. Header tokens and merged
     /// context cells never count, so neither can mask an unprotected table.
-    indexed_cells: usize,
+    guarded_rows: usize,
+    /// Text columns none of whose private values are long enough to index.
+    unguarded_columns: Vec<String>,
 }
 
 /// Minimal structural JSON/Python keywords excluded from indexing so schema envelopes and
@@ -293,7 +331,7 @@ const SHORT_STOPWORDS: &[&str] = &[
 const STRUCTURAL_MEASURE_NUMS: &[i64] = &[
     0, 1, 2, 3, 4, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 1024, 2000, 2024, 2025, 2026, 2048,
     2090, 2091, 2092, 2093, 2094, 2095, 2096, 2097, 2098, 2099, 3000, 4096, 5000, 8080, 10000,
-    100_000, 1_000_000,
+    16384, 100_000, 1_000_000,
 ];
 
 /// Generic public consumer email domains exempted from email domain sub-token matching.
@@ -435,6 +473,358 @@ const SUBTOKEN_STOPWORDS: &[&str] = &[
     "west",
 ];
 
+/// Values that are not private, for the tables of one gate: approved labels and bounds, generic
+/// words, header words, and anything SmokeGlass prompts always contain. Indexing these would block
+/// every request without protecting anyone.
+pub(crate) struct PublicValues {
+    allowed_tokens: FxHashSet<String>,
+    /// Header and table-name words plus common SQL/English words, never indexed as name parts.
+    schema_words: FxHashSet<String>,
+    header_words: FxHashSet<String>,
+    /// Approved labels, one per line in lowercase.
+    labels: FilteredText,
+    /// Headers, table names, and approved labels: what the envelope of these tables always contains.
+    envelope_text: FilteredText,
+    /// Format hints of the columns (`9.999,99 €`), one per line in lowercase.
+    hints: FilteredText,
+    /// The coarse bounds as the envelope prints them (`1500000.0`), one per line.
+    shown_bounds: FilteredText,
+    /// Numbers the envelope shows: coarse bounds, and what the format hints read as.
+    pub(crate) bounds: Vec<f64>,
+}
+
+/// Fixed text that many cells are looked up in.
+struct FilteredText {
+    text: String,
+    filter: GramFilter,
+}
+
+impl FilteredText {
+    fn new(text: String) -> Self {
+        let filter = GramFilter::new(&text);
+        Self { text, filter }
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        gated_find(&self.text, &self.filter, needle).is_some()
+    }
+
+    fn contains_word(&self, needle: &str) -> bool {
+        gated_find_bounded(&self.text, &self.filter, needle).is_some()
+    }
+}
+
+impl PublicValues {
+    pub(crate) fn from_tables(tables: &[(&RawTable, &TableProfile)]) -> Self {
+        // Union approved categories and coarse numeric bounds across all tables so a frosted
+        // envelope never false-positives on its own approved metadata.
+        let mut allowed_tokens = FxHashSet::default();
+        let mut bounds: Vec<f64> = Vec::new();
+        let mut schema_words = FxHashSet::default();
+        let mut public_headers = FxHashSet::default();
+        let mut labels = String::new();
+        let mut names = String::new();
+        let mut hints = String::new();
+        let mut shown_bounds = String::new();
+        for &(raw, profile) in tables {
+            for label in allowed_category_set(profile) {
+                for part in split_identifier_parts(&label) {
+                    schema_words.insert(fold_unicode_canonical(&part));
+                }
+                labels.push_str(&label.to_lowercase());
+                labels.push('\n');
+                allowed_tokens.insert(label);
+            }
+            for part in split_identifier_parts(&profile.table_name) {
+                schema_words.insert(fold_unicode_canonical(&part));
+            }
+            names.push_str(&profile.table_name.to_lowercase());
+            names.push('\n');
+            for (col_idx, h) in raw.headers.iter().enumerate() {
+                let flagged = profile
+                    .columns
+                    .get(col_idx)
+                    .is_some_and(|c| c.header_warning);
+                if !flagged {
+                    names.push_str(&h.to_lowercase());
+                    names.push('\n');
+                    public_headers.insert(fold_unicode_canonical(h));
+                    for part in split_identifier_parts(h) {
+                        public_headers.insert(fold_unicode_canonical(&part));
+                    }
+                    // Stand-ins split `HomeTown` into words, and a cell may spell out `home_town`.
+                    let words = header_words(h);
+                    public_headers.insert(words.join(" "));
+                    public_headers.insert(words.concat());
+                    public_headers.extend(words);
+                }
+            }
+            for col in &profile.columns {
+                // A price of `$9,999.99` under the hint `$9,999.99` would block every request.
+                if let Some(hint) = &col.format_hint {
+                    hints.push_str(&hint.to_lowercase());
+                    hints.push('\n');
+                    let shown = extract_payload_numbers(hint)
+                        .into_iter()
+                        .chain(extract_comma_numbers(hint));
+                    bounds.extend(shown.map(|(value, _, _)| value));
+                }
+                for bound in [col.coarse_min, col.coarse_max].into_iter().flatten() {
+                    if bound.is_finite() {
+                        bounds.push(bound);
+                        shown_bounds.push_str(&serde_json::to_string(&bound).unwrap_or_default());
+                        shown_bounds.push('\n');
+                        // The envelope prints `-90000.0`, in which a cell `90000` would be found too.
+                        for shown in [bound, bound.abs()] {
+                            allowed_tokens.insert(shown.to_string());
+                            if shown.fract() == 0.0 && shown.abs() < 9_007_199_254_740_992.0 {
+                                let as_i64 = shown as i64;
+                                allowed_tokens.insert(as_i64.to_string());
+                                allowed_tokens.insert(format!("{as_i64}.0"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        schema_words.extend(public_headers.iter().cloned());
+        schema_words.extend(SUBTOKEN_STOPWORDS.iter().map(|w| (*w).to_owned()));
+        names.push_str(&labels);
+        Self {
+            allowed_tokens,
+            schema_words,
+            header_words: public_headers,
+            labels: FilteredText::new(labels),
+            envelope_text: FilteredText::new(names),
+            hints: FilteredText::new(hints),
+            shown_bounds: FilteredText::new(shown_bounds),
+            bounds,
+        }
+    }
+
+    /// True when a whole cell is public. `lower` is `trimmed` in ASCII lowercase.
+    pub(crate) fn contains(
+        &self,
+        trimmed: &str,
+        lower: &str,
+        col_type: ColumnType,
+        header: &str,
+    ) -> bool {
+        self.allowed_tokens.contains(lower)
+            || GENERIC_EXCLUSIONS.contains(&lower)
+            || SUBTOKEN_STOPWORDS.contains(&lower)
+            // A surname that is also a header stays private, unless it says only `price`.
+            || (self.header_words.contains(lower)
+                && (col_type != ColumnType::IdentifierRedacted || is_ordinary_header(lower)))
+            || is_public_label(trimmed, header)
+            || self.labels.contains_word(lower)
+            || self.hints.contains(lower)
+            || (always_sent_filter().may_contain(lower)
+                && is_always_sent(lower, is_plain_word(trimmed)))
+    }
+
+    /// True when a single word also occurs inside a longer word that requests contain anyway, such as
+    /// `Market` with a `marketing_spend` column, or `Engine` in the generic label `Engineering`. It can
+    /// then only be matched as a whole word.
+    fn is_inside_sent_word(&self, word: &str, lower: &str) -> bool {
+        is_plain_word(word)
+            && (self.envelope_text.contains(lower)
+                || generic_words().contains(lower)
+                || (always_sent_filter().may_contain(lower) && is_always_sent(lower, false)))
+    }
+
+    /// True when a value occurs inside a bound that the envelope prints: a salary of `150000` in
+    /// `1500000.0`, or a refund of `-1000` in `-10000.0`. Like a word inside a longer word, it can then
+    /// only be matched where it stands alone.
+    fn is_inside_shown_bound(&self, lower: &str) -> bool {
+        self.shown_bounds.contains(lower)
+    }
+
+    /// True when one word of a name or email (folded to lowercase) is not worth guarding.
+    fn contains_part(&self, part: &str) -> bool {
+        self.schema_words.contains(part)
+            || self.allowed_tokens.contains(part)
+            || is_public_label(part, "")
+            || (always_sent_filter().may_contain(part) && is_always_sent(part, true))
+    }
+}
+
+fn generic_words() -> &'static FilteredText {
+    static WORDS: std::sync::OnceLock<FilteredText> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| FilteredText::new(label_words_text().to_owned()))
+}
+
+fn always_sent_filter() -> &'static GramFilter {
+    static FILTER: std::sync::OnceLock<GramFilter> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| GramFilter::new(crate::prompts::always_sent_text()))
+}
+
+/// Short plain words (`Chen`, `Rose`) are matched as whole words, because as substrings they hit
+/// ordinary text (`kitchen`, `prose`).
+fn is_short_word(s: &str) -> bool {
+    s.len() <= 5 && is_plain_word(s)
+}
+
+fn is_plain_word(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// A cell without the punctuation around it (`Acme Inc.` -> `Acme Inc`), when that is still distinctive
+/// text of its own.
+fn without_outer_punctuation(cell: &str) -> Option<&str> {
+    let core = cell.trim_matches(|c: char| !c.is_alphanumeric());
+    (core.len() < cell.len() && core.chars().count() >= 4 && core.chars().any(char::is_alphabetic))
+        .then_some(core)
+}
+
+/// DEF-03 & DEF-04: whether a private cell is long enough to look for. Short codes (3+ characters on
+/// ID/category/text columns, leading-zero codes) and 4-5 digit integers are included and matched on
+/// word boundaries, to avoid false positives inside longer words or hashes.
+pub(crate) fn should_index_raw(
+    trimmed: &str,
+    lower: &str,
+    col_type: ColumnType,
+    config: &AirlockConfig,
+) -> bool {
+    let min_len = config.min_token_len.max(3);
+    let is_id_or_cat_col = matches!(
+        col_type,
+        ColumnType::IdentifierRedacted | ColumnType::Categorical | ColumnType::FreeText
+    );
+    let char_len = trimmed.chars().count();
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if is_leading_zero_code(trimmed)
+            || trimmed.len() >= 6
+            || (trimmed.len() >= 4 && is_id_or_cat_col)
+        {
+            true
+        } else if trimmed.len() == 4 || trimmed.len() == 5 {
+            trimmed
+                .parse::<i64>()
+                .map_or(true, |v| !STRUCTURAL_MEASURE_NUMS.contains(&v))
+        } else {
+            min_len <= 3 && trimmed.len() == 3 && is_id_or_cat_col
+        }
+    } else if char_len >= min_len {
+        true
+    } else {
+        char_len == 3 && is_id_or_cat_col && !SHORT_STOPWORDS.contains(&lower)
+    }
+}
+
+fn is_leading_zero_code(trimmed: &str) -> bool {
+    trimmed.len() >= 3 && trimmed.starts_with('0') && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an exact amount is distinctive enough to look for in other spellings (`4,820.5`). Amounts
+/// are matched whatever their sign, so a refund of `-1000` is as ordinary as `1000`, which is in the
+/// row count `100..1000` of every other envelope.
+pub(crate) fn is_guarded_number(val: f64, bounds: &[f64]) -> bool {
+    let val = val.abs();
+    let is_whole = val.fract() <= 1e-9;
+    let is_structural =
+        val.fract() == 0.0 && val < 9e15 && STRUCTURAL_MEASURE_NUMS.contains(&(val as i64));
+    val >= if is_whole { 1000.0 } else { 1.0 }
+        && !is_structural
+        && !bounds.iter().any(|&b| float_eq(b.abs(), val))
+}
+
+/// Text columns whose cells mostly look like personal names, whatever the header says. Each part of
+/// those names is guarded, not just the full value.
+pub(crate) fn holds_person_names(raw: &RawTable, profile: &TableProfile) -> BTreeSet<usize> {
+    profile
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            matches!(
+                c.inferred_type,
+                ColumnType::Categorical | ColumnType::FreeText
+            )
+        })
+        .filter(|(idx, c)| {
+            let (mut names, mut total) = (0usize, 0usize);
+            for cell in raw.rows.iter().filter_map(|r| r.get(*idx)) {
+                let cell = cell.trim();
+                if !cell.is_empty() {
+                    total += 1;
+                    names += usize::from(
+                        looks_like_person_name(cell) && !is_public_label(cell, &c.name),
+                    );
+                }
+            }
+            names * 10 >= total * 7 && names > 0
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn looks_like_person_name(cell: &str) -> bool {
+    let words: Vec<&str> = split_name(cell).collect();
+    cell.len() <= 48
+        && (2..=4).contains(&words.len())
+        && words.iter().all(|w| {
+            let w = w.trim_end_matches([',', '.']);
+            w.chars().next().is_some_and(char::is_uppercase)
+                && w.chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '\'' | '-' | '.' | '\u{2019}'))
+        })
+}
+
+/// Words of a name, also when it is written `Doe,Jane`.
+fn split_name(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .filter(|w| !w.is_empty())
+}
+
+/// The words of a full name with the family name last, or `None` when `cell` is something else.
+pub(crate) fn full_name_words(cell: &str) -> Option<Vec<&str>> {
+    let words = match cell.split_once(',') {
+        Some((family, given)) if !family.trim().is_empty() && !given.contains(',') => {
+            split_name(given).chain(split_name(family)).collect()
+        }
+        Some(_) => return None,
+        None => split_name(cell).collect::<Vec<&str>>(),
+    };
+    let words: Vec<&str> = words
+        .into_iter()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect();
+    let is_name = (2..=4).contains(&words.len())
+        && words.iter().all(|w| {
+            !w.is_empty()
+                && w.chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '\'' | '-' | '.' | '\u{2019}'))
+        });
+    is_name.then_some(words)
+}
+
+/// Other ways to write the full name in `cell`: people ask about `Amy Lee` when the file says
+/// `Lee, Amy`, and leave out middle names. Every one contains the first and the last of `words`, which
+/// are those of `full_name_words`.
+pub(crate) fn name_spellings(cell: &str, words: &[&str]) -> Vec<String> {
+    let mut out = vec![words.join(" ")];
+    let mut add_reversed = |given: &[&str], family: &[&str]| {
+        for separator in [", ", ",", " "] {
+            out.push(format!(
+                "{}{separator}{}",
+                family.join(" "),
+                given.join(" ")
+            ));
+        }
+    };
+    for at in 1..words.len() {
+        let (given, family) = words.split_at(at);
+        add_reversed(given, family);
+    }
+    if let [first, _, .., last] = words {
+        add_reversed(&[*first], &[*last]);
+        out.push(format!("{first} {last}"));
+    }
+    out.retain(|spelling| spelling != cell);
+    out
+}
+
 impl AirlockGate {
     /// Construct an `AirlockGate` indexing all non-generic private cells in `raw` that were
     /// NOT explicitly approved as k-anonymous categories in `profile`.
@@ -447,54 +837,24 @@ impl AirlockGate {
     /// loaded local table simultaneously (used for multi-table joins and workspaces).
     #[must_use]
     pub fn from_tables(tables: &[(&RawTable, &TableProfile)], config: &AirlockConfig) -> Self {
+        Self::index(tables, PublicValues::from_tables(tables), true, config)
+    }
+
+    /// `split_names` also guards each word of cells that look like personal names.
+    fn index(
+        tables: &[(&RawTable, &TableProfile)],
+        public: PublicValues,
+        split_names: bool,
+        config: &AirlockConfig,
+    ) -> Self {
         let min_len = config.min_token_len.max(3);
-        let strict_mode = min_len <= 3;
         let multi = tables.len() > 1;
-
-        // Union k-anonymous approved categories AND approved coarse numeric bounds across all
-        // tables so a frosted envelope never false-positives on its own approved metadata
-        // (while non-coarse values like exact salaries or account numbers remain 100% blocked).
-        let mut allowed_tokens = FxHashSet::default();
-        let mut allowed_numeric_values: Vec<f64> = Vec::new();
-        let mut schema_words = FxHashSet::default();
-
-        for &(raw, profile) in tables {
-            allowed_tokens.extend(allowed_category_set(profile));
-            for part in split_identifier_parts(&profile.table_name) {
-                schema_words.insert(fold_unicode_canonical(&part));
-            }
-            for (col_idx, h) in raw.headers.iter().enumerate() {
-                let flagged = profile
-                    .columns
-                    .get(col_idx)
-                    .is_some_and(|c| c.header_warning);
-                if !flagged {
-                    schema_words.insert(fold_unicode_canonical(h));
-                    for part in split_identifier_parts(h) {
-                        schema_words.insert(fold_unicode_canonical(&part));
-                    }
-                }
-            }
-            for col in &profile.columns {
-                for bound in [col.coarse_min, col.coarse_max].into_iter().flatten() {
-                    if bound.is_finite() {
-                        allowed_numeric_values.push(bound);
-                        allowed_tokens.insert(bound.to_string());
-                        if bound.fract() == 0.0 && bound.abs() < 9_007_199_254_740_992.0 {
-                            let as_i64 = bound as i64;
-                            allowed_tokens.insert(as_i64.to_string());
-                            allowed_tokens.insert(format!("{as_i64}.0"));
-                        }
-                    }
-                }
-            }
-        }
-        for &w in SUBTOKEN_STOPWORDS {
-            schema_words.insert(w.to_owned());
-        }
 
         // Deduplicate by canonical lowercase token while keeping deterministic provenance.
         let mut seen: FxHashMap<String, IndexedToken> = FxHashMap::default();
+        // Other ways to write a full name. A cell that says exactly the same takes precedence, in
+        // whatever order the rows come.
+        let mut seen_spellings: FxHashMap<String, IndexedToken> = FxHashMap::default();
         let mut seen_numeric: BTreeMap<u64, NumericToken> = BTreeMap::new();
         let mut seen_digits: BTreeMap<String, DigitSkeleton> = BTreeMap::new();
         let mut seen_dates: BTreeMap<(u16, u8, u8), DateReformatToken> = BTreeMap::new();
@@ -504,8 +864,9 @@ impl AirlockGate {
         // cell that merely equals a numeric-secret header is still indexed in full.
         let mut processed_cells: FxHashSet<String> = FxHashSet::default();
         let mut total_non_empty_cells = 0usize;
-        let mut eligible_cells = 0usize;
-        let mut indexed_cells = 0usize;
+        let mut private_rows = 0usize;
+        let mut guarded_rows = 0usize;
+        let mut unguarded_columns: Vec<String> = Vec::new();
 
         for &(raw, profile) in tables {
             // DEF-18: An SSN, EIN, or formatted account/card/phone number masquerading as a
@@ -518,22 +879,9 @@ impl AirlockGate {
                     } else {
                         Arc::from(trimmed_h)
                     };
-                    let lower = trimmed_h.to_ascii_lowercase();
-                    let folded = fold_unicode_canonical(trimmed_h);
-                    let compact_folded = if folded.chars().any(char::is_alphabetic) {
-                        strip_non_alnum(&folded)
-                    } else {
-                        String::new()
-                    };
-                    seen.entry(lower.clone()).or_insert(IndexedToken {
-                        raw: trimmed_h.to_owned(),
-                        lower,
-                        folded,
-                        compact_folded,
-                        boundary_only: false,
-                        column_index: col_idx,
-                        column_name: col_name.clone(),
-                    });
+                    let token =
+                        IndexedToken::new(trimmed_h.to_owned(), false, col_idx, col_name.clone());
+                    seen.entry(token.lower.clone()).or_insert(token);
                     let digits: String = trimmed_h.chars().filter(char::is_ascii_digit).collect();
                     if digits.len() >= 7 {
                         seen_digits.entry(digits.clone()).or_insert(DigitSkeleton {
@@ -561,7 +909,21 @@ impl AirlockGate {
                     }
                 })
                 .collect();
+            let name_columns = if split_names {
+                holds_person_names(raw, profile)
+            } else {
+                BTreeSet::new()
+            };
+            let comma_columns: Vec<bool> = profile
+                .columns
+                .iter()
+                .map(|c| writes_decimal_comma(c.format_hint.as_deref()))
+                .collect();
+            // Per column: (has private cells, some of them are indexed).
+            let mut coverage = vec![(false, false); col_names.len()];
             for row in &raw.rows {
+                let mut row_is_private = false;
+                let mut row_is_guarded = false;
                 for (col_idx, cell) in row.iter().enumerate() {
                     let trimmed = cell.trim();
                     if trimmed.is_empty() {
@@ -575,60 +937,27 @@ impl AirlockGate {
                         .map_or(ColumnType::FreeText, |c| c.inferred_type);
 
                     let lower = trimmed.to_ascii_lowercase();
-                    if allowed_tokens.contains(&lower)
-                        || GENERIC_EXCLUSIONS.contains(&lower.as_str())
-                    {
+                    let header = raw.headers.get(col_idx).map_or("", String::as_str);
+                    if public.contains(trimmed, &lower, col_type, header) {
                         continue;
                     }
-                    eligible_cells += 1;
-
-                    let char_len = trimmed.chars().count();
-                    let is_all_digits = trimmed.bytes().all(|b| b.is_ascii_digit());
-                    let is_leading_zero_code =
-                        is_all_digits && trimmed.len() >= 3 && trimmed.starts_with('0');
-                    let is_id_or_cat_col = matches!(
-                        col_type,
-                        ColumnType::IdentifierRedacted
-                            | ColumnType::Categorical
-                            | ColumnType::FreeText
-                    );
-
-                    // DEF-03 & DEF-04: Index short private codes (3+ chars on ID/cat/text or
-                    // leading-zero codes) and 4-5 digit integers on ID/cat/text/leading-zero
-                    // columns or 5+ digit non-structural measures, using word boundaries to
-                    // avoid false positives inside longer words or hashes.
-                    let should_index_raw = if is_all_digits {
-                        if is_leading_zero_code
-                            || trimmed.len() >= 6
-                            || (trimmed.len() >= 4 && is_id_or_cat_col)
-                        {
-                            true
-                        } else if trimmed.len() == 4 || trimmed.len() == 5 {
-                            trimmed
-                                .parse::<i64>()
-                                .map_or(true, |v| !STRUCTURAL_MEASURE_NUMS.contains(&v))
-                        } else {
-                            strict_mode && trimmed.len() == 3 && is_id_or_cat_col
-                        }
-                    } else if char_len >= min_len {
-                        true
-                    } else if char_len == 3 && is_id_or_cat_col {
-                        !SHORT_STOPWORDS.contains(&lower.as_str())
-                    } else {
-                        false
-                    };
-                    if should_index_raw {
-                        indexed_cells += 1;
+                    let indexed = should_index_raw(trimmed, &lower, col_type, config);
+                    row_is_private = true;
+                    row_is_guarded |= indexed;
+                    if let Some(c) = coverage.get_mut(col_idx) {
+                        c.0 = true;
+                        c.1 |= indexed;
                     }
 
                     // A repeated value whose numeric, digit, and date indexes were already built
                     // (those depend only on the text) can be skipped, unless this column type
                     // still needs a raw token for it or a column-dependent sub-token pass.
-                    let wants_subtokens =
-                        col_type == ColumnType::IdentifierRedacted || trimmed.contains('@');
+                    let wants_subtokens = col_type == ColumnType::IdentifierRedacted
+                        || name_columns.contains(&col_idx)
+                        || trimmed.contains('@');
                     if !wants_subtokens
                         && processed_cells.contains(&lower)
-                        && (!should_index_raw || seen.contains_key(&lower))
+                        && (!indexed || seen.contains_key(&lower))
                     {
                         continue;
                     }
@@ -637,78 +966,74 @@ impl AirlockGate {
                         continue;
                     };
 
-                    if should_index_raw && !seen.contains_key(&lower) {
+                    if indexed && !seen.contains_key(&lower) {
                         // Values shorter than the configured minimum (3-char codes in default
-                        // mode) and short integers match only on word boundaries; in `--strict`
-                        // mode 3-char values are ordinary substring tokens.
-                        let boundary_only =
-                            char_len < min_len || (is_all_digits && trimmed.len() < 6);
-                        let folded = fold_unicode_canonical(trimmed);
-                        // Only compute punctuation-stripped `compact_folded` for tokens containing
-                        // letters (e.g., spaced-out names `B o b M o r a l e s`), never for plain
-                        // decimals (`12345.67` must not collapse into unrelated integer `1234567`).
-                        let compact_folded = if folded.chars().any(char::is_alphabetic) {
-                            strip_non_alnum(&folded)
-                        } else {
-                            String::new()
+                        // mode), short plain words, and short integers match only on word
+                        // boundaries. In `--strict` mode words are ordinary substring tokens, except
+                        // where that would match the fixed text of every request.
+                        let boundary_only = |text: &str, lower: &str| {
+                            text.chars().count() < min_len
+                                || (text.len() < 6 && text.bytes().all(|b| b.is_ascii_digit()))
+                                || (min_len > 3 && is_short_word(text))
+                                || public.is_inside_sent_word(text, lower)
+                                || public.is_inside_shown_bound(lower)
                         };
-                        seen.insert(
-                            lower.clone(),
-                            IndexedToken {
-                                raw: trimmed.to_owned(),
-                                lower: lower.clone(),
-                                folded,
-                                compact_folded,
-                                boundary_only,
-                                column_index: col_idx,
-                                column_name: col_name.clone(),
-                            },
+                        // `Acme Inc.` is also looked for without its full stop.
+                        if let Some(core) = without_outer_punctuation(trimmed) {
+                            let core_lower = core.to_ascii_lowercase();
+                            if !seen.contains_key(&core_lower)
+                                && !public.contains(core, &core_lower, col_type, header)
+                            {
+                                let bounded = boundary_only(core, &core_lower);
+                                let name = col_name.clone();
+                                let token =
+                                    IndexedToken::new(core.to_owned(), bounded, col_idx, name);
+                                seen.insert(core_lower, token);
+                            }
+                        }
+                        let bounded = boundary_only(trimmed, &lower);
+                        let token = IndexedToken::new(
+                            trimmed.to_owned(),
+                            bounded,
+                            col_idx,
+                            col_name.clone(),
                         );
+                        seen.insert(lower.clone(), token);
                     }
 
                     // DEF-05 (1): Numeric value reformat index (`4820.50` vs `4820.5`, `4,820.50`,
                     // `4.8205e3`, and integer part `987654` of `987654.25`).
-                    if !is_leading_zero_code && let Some(val) = parse_numeric_cell(trimmed) {
-                        let is_round_structural = val.fract() == 0.0
-                            && val.abs() < 9e15
-                            && STRUCTURAL_MEASURE_NUMS.contains(&(val as i64));
-                        let is_approved_bound =
-                            allowed_numeric_values.iter().any(|&b| float_eq(b, val));
-                        let significant_enough = (val.fract().abs() <= 1e-9 && val.abs() >= 1000.0)
-                            || (val.fract().abs() > 1e-9 && val.abs() >= 1.0);
-                        if significant_enough && !is_round_structural && !is_approved_bound {
-                            let canonical_bits = if val == 0.0 {
-                                0.0f64.to_bits()
-                            } else {
-                                val.to_bits()
-                            };
-                            let trunc_int = if val.fract().abs() > 1e-9
-                                && val.abs() >= 10_000.0
-                                && val.abs() < 9e15
+                    let comma_column = comma_columns.get(col_idx).copied().unwrap_or(false);
+                    if !is_leading_zero_code(trimmed)
+                        && let Some((signed, decimal_comma)) =
+                            parse_numeric_cell(trimmed, comma_column)
+                        && is_guarded_number(signed, &public.bounds)
+                    {
+                        // A debt of `-1812.50` is asked about as `1812.50`.
+                        let val = signed.abs();
+                        let trunc_int = if val.fract() > 1e-9 && (10_000.0..9e15).contains(&val) {
+                            let ti = val.trunc() as i64;
+                            if STRUCTURAL_MEASURE_NUMS.contains(&ti)
+                                || public.bounds.iter().any(|&b| float_eq(b.abs(), ti as f64))
                             {
-                                let ti = val.trunc() as i64;
-                                if STRUCTURAL_MEASURE_NUMS.contains(&ti)
-                                    || allowed_numeric_values
-                                        .iter()
-                                        .any(|&b| float_eq(b, ti as f64))
-                                {
-                                    None
-                                } else {
-                                    Some(ti)
-                                }
-                            } else {
                                 None
-                            };
-                            seen_numeric
-                                .entry(canonical_bits)
-                                .or_insert_with(|| NumericToken {
-                                    value: val,
-                                    trunc_int,
-                                    column_index: col_idx,
-                                    column_name: col_name.clone(),
-                                    token_len: trimmed.len(),
-                                });
-                        }
+                            } else {
+                                Some(ti)
+                            }
+                        } else {
+                            None
+                        };
+                        seen_numeric
+                            .entry(val.to_bits())
+                            .and_modify(|t| t.decimal_comma |= decimal_comma)
+                            .or_insert_with(|| NumericToken {
+                                value: val,
+                                trunc_int,
+                                decimal_comma,
+                                column_index: col_idx,
+                                column_name: col_name.clone(),
+                                token_len: trimmed.len(),
+                            });
                     }
 
                     // DEF-05 (2): Digit-skeleton index for formatted SSNs, phones, card numbers
@@ -726,22 +1051,48 @@ impl AirlockGate {
 
                     // DEF-05 (3): Date reformat index (`1980-02-01` -> `02/01/1980`, `2/1/1980`,
                     // `01/02/1980`, `1980/02/01`, `19800201`, etc.).
-                    if let Some(date) = parse_iso_date_parts(trimmed) {
-                        seen_dates.entry(date).or_insert_with(|| DateReformatToken {
-                            date,
-                            column_index: col_idx,
-                            column_name: col_name.clone(),
-                            token_len: trimmed.len(),
-                        });
+                    let iso = parse_iso_date_parts(trimmed);
+                    let is_iso_cell = iso.is_some() && trimmed.len() == 10;
+                    for date in iso.map_or_else(|| parse_non_iso_dates(trimmed), |d| vec![d]) {
+                        seen_dates
+                            .entry(date)
+                            .and_modify(|d| d.is_iso_cell &= is_iso_cell)
+                            .or_insert_with(|| DateReformatToken {
+                                date,
+                                is_iso_cell,
+                                column_index: col_idx,
+                                column_name: col_name.clone(),
+                                token_len: trimmed.len(),
+                            });
                     }
 
                     // DEF-05 (4): Identifier / name / email component sub-tokens
                     // (e.g., `Alice Henderson` -> `alice`, `henderson`;
                     // `alice.vance@acme-private.example` -> `alice`, `vance`, `acme-private.example`).
                     if wants_subtokens {
-                        for part in
-                            extract_private_subtokens(trimmed, &schema_words, &allowed_tokens)
+                        let parts = email_and_name_parts(trimmed, &public);
+                        // A name whose words are too short to guard one by one (`Lee, Amy`) is
+                        // guarded in the other ways to write it.
+                        let is_guarded = |word: &str| {
+                            let word = fold_unicode_canonical(word);
+                            parts.iter().any(|(part, _)| *part == word)
+                        };
+                        if let Some(words) = full_name_words(trimmed)
+                            && !words.first().is_some_and(|w| is_guarded(w))
+                            && !words.last().is_some_and(|w| is_guarded(w))
                         {
+                            for spelling in name_spellings(trimmed, &words) {
+                                let lower = spelling.to_ascii_lowercase();
+                                if !seen_spellings.contains_key(&lower)
+                                    && !public.contains(&spelling, &lower, col_type, header)
+                                {
+                                    let name = col_name.clone();
+                                    let token = IndexedToken::new(spelling, true, col_idx, name);
+                                    seen_spellings.insert(lower, token);
+                                }
+                            }
+                        }
+                        for (part, _) in parts {
                             seen_subtokens
                                 .entry(part.clone())
                                 .or_insert_with(|| SubToken {
@@ -753,12 +1104,34 @@ impl AirlockGate {
                     }
                     processed_cells.insert(lower);
                 }
+                private_rows += usize::from(row_is_private);
+                guarded_rows += usize::from(row_is_guarded);
+            }
+            for (idx, (has_private, has_indexed)) in coverage.into_iter().enumerate() {
+                let is_text = profile.columns.get(idx).is_some_and(|c| {
+                    matches!(
+                        c.inferred_type,
+                        ColumnType::IdentifierRedacted
+                            | ColumnType::Categorical
+                            | ColumnType::FreeText
+                    )
+                });
+                if is_text
+                    && has_private
+                    && !has_indexed
+                    && let Some(name) = col_names.get(idx)
+                {
+                    unguarded_columns.push(name.to_string());
+                }
             }
         }
 
         // Membership is only needed during the cell walk. Free it before the final vectors
         // are allocated so both representations don't contribute to the build peak.
         drop(processed_cells);
+        for (lower, token) in seen_spellings {
+            seen.entry(lower).or_insert(token);
+        }
 
         // Sort longest tokens first so traceback scrubbing replaces full values before substrings.
         let mut tokens: Vec<IndexedToken> = seen.into_values().collect();
@@ -773,6 +1146,7 @@ impl AirlockGate {
         let mut numeric_tokens: Vec<NumericToken> = seen_numeric.into_values().collect();
         numeric_tokens.sort_by(|a, b| a.value.total_cmp(&b.value));
         let numeric_trunc_index = build_trunc_index(&numeric_tokens);
+        let reads_decimal_comma = numeric_tokens.iter().any(|t| t.decimal_comma);
         let digit_skeletons: Vec<DigitSkeleton> = seen_digits.into_values().collect();
         let date_reformats: Vec<DateReformatToken> = seen_dates.into_values().collect();
         let sub_tokens: Vec<SubToken> = seen_subtokens.into_values().collect();
@@ -780,26 +1154,30 @@ impl AirlockGate {
         Self {
             tokens,
             numeric_tokens,
+            reads_decimal_comma,
             numeric_trunc_index,
-            allowed_numeric_values,
+            allowed_numeric_values: public.bounds,
             digit_skeletons,
             date_reformats,
             sub_tokens,
             total_non_empty_cells,
-            eligible_cells,
-            indexed_cells,
+            private_rows,
+            guarded_rows,
+            unguarded_columns,
         }
     }
 
     /// Merge private local text that is NOT part of any table sent to the LLM (for example PDF
     /// letterhead, statement banners, or footers excluded from the extracted grid) into this gate,
     /// so it is blocked if it ever appears in an outbound payload. Cells are indexed like
-    /// `free_text` cells (full value, digit skeletons, dates, numbers, and email parts).
+    /// `free_text` cells (full value, digit skeletons, dates, numbers, and email parts). `tables` are
+    /// the ones this gate was built from: a letterhead that repeats a column name is not private.
     #[must_use]
     pub fn with_context_cells(
         mut self,
         label: &str,
         cells: &[String],
+        tables: &[(&RawTable, &TableProfile)],
         config: &AirlockConfig,
     ) -> Self {
         let rows: Vec<Vec<String>> = cells
@@ -826,13 +1204,16 @@ impl AirlockGate {
                 inferred_type: ColumnType::FreeText,
                 null_pct: 0,
                 distinct_ratio_pct: 100,
+                format_hint: None,
                 allowed_categories: Vec::new(),
+                private_labels: false,
                 coarse_min: None,
                 coarse_max: None,
                 approx_max_len: None,
             }],
         };
-        let ctx = Self::from_tables(&[(&raw, &profile)], config);
+        let public = PublicValues::from_tables(tables);
+        let ctx = Self::index(&[(&raw, &profile)], public, false, config);
 
         let existing: BTreeSet<String> = self.tokens.iter().map(|t| t.lower.clone()).collect();
         self.tokens.extend(
@@ -849,7 +1230,17 @@ impl AirlockGate {
         self.numeric_tokens.extend(ctx.numeric_tokens);
         self.numeric_tokens
             .sort_by(|a, b| a.value.total_cmp(&b.value));
+        // One token per amount, read with a decimal comma if any cell holding it was.
+        self.numeric_tokens.dedup_by(|later, kept| {
+            let same = later.value.to_bits() == kept.value.to_bits();
+            if same {
+                kept.decimal_comma |= later.decimal_comma;
+                kept.trunc_int = kept.trunc_int.or(later.trunc_int);
+            }
+            same
+        });
         self.numeric_trunc_index = build_trunc_index(&self.numeric_tokens);
+        self.reads_decimal_comma = self.numeric_tokens.iter().any(|t| t.decimal_comma);
         self.digit_skeletons.extend(ctx.digit_skeletons);
         self.date_reformats.extend(ctx.date_reformats);
         self.sub_tokens.extend(ctx.sub_tokens);
@@ -868,14 +1259,20 @@ impl AirlockGate {
         self.total_non_empty_cells
     }
 
-    /// Fail-closed signal (DEF-03): `true` when the loaded tables contain potentially private
-    /// cells (anything but approved k-anonymous categories, approved coarse bounds, and
-    /// structural keywords) but ZERO of them met the raw-token index threshold (for example
-    /// tables made only of 1-2 character codes). Callers MUST refuse to transmit to a remote
-    /// endpoint in this state, because an `Allow` verdict would carry no protective meaning.
+    /// Fail-closed signal (DEF-03): `true` when fewer than half of the rows that hold private
+    /// values have even one value long enough to recognize (for example tables of 1-2 character
+    /// codes). One long cell somewhere does not make such a table safe. Callers MUST refuse to
+    /// transmit to a remote endpoint in this state, because an `Allow` verdict would carry no
+    /// protective meaning.
     #[must_use]
     pub fn is_unprotected(&self) -> bool {
-        self.indexed_cells == 0 && self.eligible_cells > 0
+        self.guarded_rows * 2 < self.private_rows
+    }
+
+    /// Text columns whose values are all too short to recognize in outbound text.
+    #[must_use]
+    pub fn unguarded_columns(&self) -> &[String] {
+        &self.unguarded_columns
     }
 
     /// Export the fully built private token index as a compact, serializable snapshot so a host
@@ -916,6 +1313,7 @@ impl AirlockGate {
                     n.trunc_int,
                     col_ref(n.column_index, &n.column_name),
                     n.token_len,
+                    n.decimal_comma,
                 )
             })
             .collect();
@@ -933,7 +1331,10 @@ impl AirlockGate {
         let dates = self
             .date_reformats
             .iter()
-            .map(|d| (d.date, col_ref(d.column_index, &d.column_name), d.token_len))
+            .map(|d| {
+                let column = col_ref(d.column_index, &d.column_name);
+                (d.date, d.is_iso_cell, column, d.token_len)
+            })
             .collect();
         let sub_tokens = self
             .sub_tokens
@@ -950,8 +1351,9 @@ impl AirlockGate {
             dates,
             sub_tokens,
             total_non_empty_cells: self.total_non_empty_cells,
-            eligible_cells: self.eligible_cells,
-            indexed_cells: self.indexed_cells,
+            private_rows: self.private_rows,
+            guarded_rows: self.guarded_rows,
+            unguarded_columns: self.unguarded_columns.clone(),
         }
     }
 
@@ -982,34 +1384,27 @@ impl AirlockGate {
         let mut tokens = Vec::with_capacity(snapshot.tokens.len());
         for (raw, col, boundary_only) in snapshot.tokens {
             let (column_index, column_name) = column(col)?;
-            let folded = fold_unicode_canonical(&raw);
-            let compact_folded = if folded.chars().any(char::is_alphabetic) {
-                strip_non_alnum(&folded)
-            } else {
-                String::new()
-            };
-            tokens.push(IndexedToken {
-                lower: raw.to_ascii_lowercase(),
+            tokens.push(IndexedToken::new(
                 raw,
-                folded,
-                compact_folded,
                 boundary_only,
                 column_index,
                 column_name,
-            });
+            ));
         }
         let mut numeric_tokens = Vec::with_capacity(snapshot.numeric.len());
-        for (value, trunc_int, col, token_len) in snapshot.numeric {
+        for (value, trunc_int, col, token_len, decimal_comma) in snapshot.numeric {
             let (column_index, column_name) = column(col)?;
             numeric_tokens.push(NumericToken {
                 value,
                 trunc_int,
+                decimal_comma,
                 column_index,
                 column_name,
                 token_len,
             });
         }
         numeric_tokens.sort_by(|a, b| a.value.total_cmp(&b.value));
+        let reads_decimal_comma = numeric_tokens.iter().any(|t| t.decimal_comma);
         let mut digit_skeletons = Vec::with_capacity(snapshot.digits.len());
         for (digits, col, token_len) in snapshot.digits {
             let (column_index, column_name) = column(col)?;
@@ -1021,10 +1416,11 @@ impl AirlockGate {
             });
         }
         let mut date_reformats = Vec::with_capacity(snapshot.dates.len());
-        for (date, col, token_len) in snapshot.dates {
+        for (date, is_iso_cell, col, token_len) in snapshot.dates {
             let (column_index, column_name) = column(col)?;
             date_reformats.push(DateReformatToken {
                 date,
+                is_iso_cell,
                 column_index,
                 column_name,
                 token_len,
@@ -1043,14 +1439,16 @@ impl AirlockGate {
         Ok(Self {
             tokens,
             numeric_tokens,
+            reads_decimal_comma,
             numeric_trunc_index,
             allowed_numeric_values: snapshot.allowed_numeric,
             digit_skeletons,
             date_reformats,
             sub_tokens,
             total_non_empty_cells: snapshot.total_non_empty_cells,
-            eligible_cells: snapshot.eligible_cells,
-            indexed_cells: snapshot.indexed_cells,
+            private_rows: snapshot.private_rows,
+            guarded_rows: snapshot.guarded_rows,
+            unguarded_columns: snapshot.unguarded_columns,
         })
     }
 
@@ -1067,7 +1465,7 @@ impl AirlockGate {
             return EgressVerdict::Allow;
         }
 
-        let views = PayloadViews::new(payload);
+        let views = PayloadViews::new(payload, self.reads_decimal_comma);
         let mut matches: Vec<LeakMatch> = Vec::new();
         let mut seen_match_keys: BTreeSet<(Arc<str>, MatchEncoding, usize)> = BTreeSet::new();
 
@@ -1086,17 +1484,23 @@ impl AirlockGate {
             }
         }
 
-        // DEF-05: Numeric reformat matches (`4820.5`, `4,820.50`, `4.8205e3`, `987654`)
-        if !self.numeric_tokens.is_empty() && !views.numbers.is_empty() {
-            for &(num_val, exact_int, byte_offset) in &views.numbers {
+        // DEF-05: Numeric reformat matches (`4820.5`, `4,820.50`, `4.8205e3`, `987654`), and
+        // `4.820,50` when a table writes its numbers that way.
+        if !self.numeric_tokens.is_empty() {
+            let usual = views.numbers.iter().map(|n| (n, false));
+            let with_comma = views.comma_numbers.iter().map(|n| (n, true));
+            for (&(num_val, exact_int, byte_offset), decimal_comma) in usual.chain(with_comma) {
                 if self
                     .allowed_numeric_values
                     .iter()
-                    .any(|&b| float_eq(b, num_val))
+                    .any(|&b| float_eq(b.abs(), num_val.abs()))
                 {
                     continue;
                 }
-                let Some(nt) = self.find_numeric_token(num_val, exact_int) else {
+                let Some(nt) = self
+                    .find_numeric_token(num_val, exact_int)
+                    .filter(|nt| nt.decimal_comma || !decimal_comma)
+                else {
                     continue;
                 };
                 if seen_match_keys.insert((
@@ -1150,9 +1554,9 @@ impl AirlockGate {
                 if gated_find(&views.lower, &views.f_lower, &year).is_none() {
                     continue;
                 }
-                // A plain `YYYY-MM-DD` cell is already a raw token; a timestamp cell is not, so
-                // its bare ISO date must be matched as a reformat too.
-                for rf in &build_date_reformats(dt.date, dt.token_len != 10) {
+                // A plain `YYYY-MM-DD` cell is already a raw token; a timestamp or `02/01/1980`
+                // cell is not, so its bare ISO date must be matched as a reformat too.
+                for rf in &build_date_reformats(dt.date, !dt.is_iso_cell) {
                     if let Some(pos) = gated_find_bounded(&views.lower, &views.f_lower, rf)
                         && seen_match_keys.insert((
                             dt.column_name.clone(),
@@ -1262,11 +1666,13 @@ impl AirlockGate {
         scrubbed
     }
 
-    /// Find the indexed numeric token equal to `value` (relative tolerance `1e-9`), or whose
-    /// truncated integer part equals the payload integer `exact_int`, in `O(log n)`.
+    /// Find the indexed numeric token equal to `value` whatever its sign (relative tolerance `1e-9`),
+    /// or whose truncated integer part equals the payload integer `exact_int`, in `O(log n)`.
     fn find_numeric_token(&self, value: f64, exact_int: Option<i64>) -> Option<&NumericToken> {
+        let value = value.abs();
+        let exact_int = exact_int.map(i64::saturating_abs);
         // `float_eq` tolerance is relative to max(|a|, |b|, 1); a 2x window is a strict superset.
-        let window = 2e-9 * value.abs().max(1.0);
+        let window = 2e-9 * value.max(1.0);
         let lo = self
             .numeric_tokens
             .partition_point(|t| t.value < value - window);
@@ -1289,7 +1695,7 @@ impl AirlockGate {
 /// are the user's own local data (no adversarial flooding), and avoiding `RandomState` keeps the
 /// `wasm32-wasip1` build free of the `random_get` WASI import.
 #[derive(Debug, Default, Clone, Copy)]
-struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -1325,8 +1731,8 @@ impl Hasher for FxHasher {
     }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 fn build_trunc_index(numeric_tokens: &[NumericToken]) -> BTreeMap<i64, usize> {
     let mut index = BTreeMap::new();
@@ -1446,12 +1852,14 @@ struct PayloadViews<'a> {
     decoded_unicode_folded: Option<(String, GramFilter)>,
     hex_prefixed_stream: Option<(String, GramFilter)>,
     numbers: Vec<(f64, Option<i64>, usize)>,
+    /// Numbers read with a decimal comma, when the gate holds any that were written like that.
+    comma_numbers: Vec<(f64, Option<i64>, usize)>,
     digit_runs: Vec<(String, usize)>,
     f_digit_runs: GramFilter,
 }
 
 impl<'a> PayloadViews<'a> {
-    fn new(payload: &'a str) -> Self {
+    fn new(payload: &'a str, reads_decimal_comma: bool) -> Self {
         let lower = payload.to_ascii_lowercase();
         let percent_upper = payload.contains('%').then(|| {
             let upper = payload.to_ascii_uppercase();
@@ -1506,6 +1914,11 @@ impl<'a> PayloadViews<'a> {
         };
 
         let numbers = extract_payload_numbers(payload);
+        let comma_numbers = if reads_decimal_comma {
+            extract_comma_numbers(payload)
+        } else {
+            Vec::new()
+        };
         let digit_runs = extract_payload_digit_runs(payload);
         let joined_runs = digit_runs
             .iter()
@@ -1531,6 +1944,7 @@ impl<'a> PayloadViews<'a> {
             decoded_unicode_folded,
             hex_prefixed_stream,
             numbers,
+            comma_numbers,
             digit_runs,
             f_digit_runs: GramFilter::new(&joined_runs),
         }
@@ -1591,9 +2005,12 @@ fn check_token(
         if let Some(p) = pos {
             return Some((MatchEncoding::UnicodeNormalized, p));
         }
-        if !tok.boundary_only
-            && let Some(p) = gated_find(&views.despaced_folded, &views.f_despaced, &tok.folded)
-        {
+        let despaced = if tok.boundary_only {
+            gated_find_bounded(&views.despaced_folded, &views.f_despaced, &tok.folded)
+        } else {
+            gated_find(&views.despaced_folded, &views.f_despaced, &tok.folded)
+        };
+        if let Some(p) = despaced {
             return Some((MatchEncoding::UnicodeNormalized, p));
         }
         if tok.compact_folded.len() >= 6
@@ -1760,8 +2177,10 @@ fn find_with_word_boundaries(haystack: &str, needle: &str) -> Option<usize> {
 /// Unicode-aware canonical folder: strips invisible zero-width chars, strips combining marks
 /// (unifying NFD with NFC), maps full-width forms (`Ａｌｉｃｅ`) to ASCII, maps common Latin
 /// diacritics to ASCII base letters, and applies full Unicode lowercase
-/// (`ZOË PETROV` == `Zoë Petrov` == `Zoe\u{0308} Petrov` == `zoe petrov`).
-fn fold_unicode_canonical(s: &str) -> String {
+/// (`ZOË PETROV` == `Zoë Petrov` == `Zoe\u{0308} Petrov` == `zoe petrov`). Typographic quotes,
+/// dashes, and spaces become the ASCII ones, because phones and word processors write `O’Brien`
+/// and `Smith–Jones` for what a file spells `O'Brien` and `Smith-Jones`.
+pub(crate) fn fold_unicode_canonical(s: &str) -> String {
     // ASCII fast path: no zero-width, combining, full-width, or diacritic characters can occur,
     // and Unicode lowercase equals ASCII lowercase.
     if s.is_ascii() {
@@ -1772,7 +2191,10 @@ fn fold_unicode_canonical(s: &str) -> String {
         // Full-width ASCII variants (U+FF01..=U+FF5E) and the ideographic space (NFKC subset).
         let raw_ch = match u32::from(orig_ch) {
             cp @ 0xFF01..=0xFF5E => char::from_u32(cp - 0xFEE0).unwrap_or(orig_ch),
-            0x3000 => ' ',
+            0x00A0 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => ' ',
+            0x00B4 | 0x02BC | 0x2018 | 0x2019 | 0x201B | 0x2032 => '\'',
+            0x201C | 0x201D | 0x201F | 0x2033 => '"',
+            0x2010..=0x2015 | 0x2212 => '-',
             _ => orig_ch,
         };
         // Strip zero-width & soft-hyphen evasion characters.
@@ -1958,17 +2380,27 @@ fn extract_0x_hex_stream(lower: &str) -> String {
     out
 }
 
-fn parse_numeric_cell(s: &str) -> Option<f64> {
+/// Numeric value of a cell and whether it was read with a decimal comma, as its column is written
+/// (`comma_column`) or else as the cell itself only reads.
+fn parse_numeric_cell(s: &str, comma_column: bool) -> Option<(f64, bool)> {
+    if !s.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Covers `(1,234.50)`, `1.234,50 €`, and `12.5%`; the rest accepts looser US grouping.
+    if let Some(read) = cell_number(s, comma_column) {
+        return Some(read);
+    }
     let cleaned = s.trim().trim_start_matches('$');
     if cleaned.is_empty() {
         return None;
     }
-    if cleaned.contains(',') {
+    let value = if cleaned.contains(',') {
         let stripped: String = cleaned.chars().filter(|&c| c != ',').collect();
-        stripped.parse::<f64>().ok().filter(|v| v.is_finite())
+        stripped.parse::<f64>()
     } else {
-        cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
-    }
+        cleaned.parse::<f64>()
+    };
+    value.ok().filter(|v| v.is_finite()).map(|v| (v, false))
 }
 
 fn float_eq(a: f64, b: f64) -> bool {
@@ -2076,6 +2508,77 @@ fn extract_payload_numbers(payload: &str) -> Vec<(f64, Option<i64>, usize)> {
     out
 }
 
+/// Numbers written with a decimal comma, or with dots or spaces between groups of three digits
+/// (`1.234,56`, `5.000`, `1 234,56`), read that way. Plain runs of digits are left to
+/// `extract_payload_numbers`.
+fn extract_comma_numbers(payload: &str) -> Vec<(f64, Option<i64>, usize)> {
+    const MAX_GROUPS: usize = 6;
+    let bytes = payload.as_bytes();
+    let is_word = |i: usize| {
+        bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let is_digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    // Byte length of a space that may stand between digit groups (space, no-break, narrow no-break).
+    let space_len = |i: usize| match bytes.get(i..) {
+        Some([b' ', ..]) => 1,
+        Some([0xC2, 0xA0, ..]) => 2,
+        Some([0xE2, 0x80, 0xAF, ..]) => 3,
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_digit(i) {
+            i += 1;
+            continue;
+        }
+        if i > 0 && is_word(i - 1) {
+            while is_word(i) {
+                i += 1;
+            }
+            continue;
+        }
+        // Pieces of digits with `.` or `,` inside, separated by single spaces.
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        let mut end = i;
+        loop {
+            let start = end;
+            while is_digit(end)
+                || (matches!(bytes.get(end), Some(b'.' | b',')) && is_digit(end + 1))
+            {
+                end += 1;
+            }
+            pieces.push((start, end));
+            let gap = space_len(end);
+            if gap == 0 || !is_digit(end + gap) {
+                break;
+            }
+            end += gap;
+        }
+        let mut first = 0usize;
+        while let Some(&(start, _)) = pieces.get(first) {
+            // The longest run of pieces from here that is one number.
+            let last = (first..pieces.len().min(first + MAX_GROUPS))
+                .rev()
+                .find_map(|last| {
+                    let (_, stop) = *pieces.get(last)?;
+                    let text = payload.get(start..stop)?;
+                    let is_grouped = last > first || text.contains(['.', ',']);
+                    let number = parse_formatted_number(text, true)
+                        .filter(|_| is_grouped && !is_word(stop))?;
+                    let whole = !text.contains(',') && number.value < 9e15;
+                    out.push((number.value, whole.then_some(number.value as i64), start));
+                    Some(last)
+                });
+            first = last.unwrap_or(first) + 1;
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
 /// Extract digit-only skeletons for cells formatted with separators like SSNs (`123-45-6789`),
 /// phone numbers (`(555) 192-3775`), or card numbers (`>= 7` digits), plus labelled account /
 /// card / phone numbers embedded in text (`Account 4552 1009 8871`, `>= 9` digits per run).
@@ -2108,7 +2611,7 @@ fn extract_formatted_digit_skeleton(cell: &str) -> Option<String> {
     }
     // Skip plain numeric scalars (e.g., floats `12345.67` or signed ints `-1234567`) which are
     // handled by numeric reformat matching, not SSN/phone digit skeletons.
-    if parse_numeric_cell(cell).is_some() {
+    if parse_numeric_cell(cell, false).is_some() {
         return None;
     }
     let digits: String = cell.chars().filter(char::is_ascii_digit).collect();
@@ -2181,7 +2684,7 @@ const MONTH_NAMES: [(&str, &str); 12] = [
 ];
 
 /// Parse the `YYYY-MM-DD` prefix of an ISO date / timestamp cell into `(year, month, day)`.
-fn parse_iso_date_parts(cell: &str) -> Option<(u16, u8, u8)> {
+pub(crate) fn parse_iso_date_parts(cell: &str) -> Option<(u16, u8, u8)> {
     if !is_iso_date_prefix(cell) {
         return None;
     }
@@ -2242,49 +2745,36 @@ fn split_identifier_parts(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extract private sub-tokens (name parts, email local parts, private email domains) from
-/// `IdentifierRedacted` cells or email cells without false-positiving on schema/SQL words.
-fn extract_private_subtokens(
-    cell: &str,
-    schema_words: &FxHashSet<String>,
-    allowed_tokens: &FxHashSet<String>,
-) -> Vec<String> {
+/// Private pieces of a name or email cell (`Alice Henderson` -> `alice`, `henderson`), each as
+/// `(folded form, original spelling)`, without schema and SQL words.
+pub(crate) fn email_and_name_parts(cell: &str, public: &PublicValues) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Some((local, domain)) = cell.split_once('@') {
-        let dom_folded = fold_unicode_canonical(domain.trim());
-        if dom_folded.contains('.')
-            && dom_folded.len() >= 5
-            && !GENERIC_EMAIL_DOMAINS.contains(&dom_folded.as_str())
-            && !allowed_tokens.contains(&dom_folded)
-            && !schema_words.contains(&dom_folded)
+    let mut push_word = |raw: &str| {
+        let p = fold_unicode_canonical(raw);
+        if p.chars().count() >= 4 && p.chars().any(char::is_alphabetic) && !public.contains_part(&p)
         {
-            out.push(dom_folded);
+            out.push((p, raw.to_owned()));
         }
+    };
+    if let Some((local, domain)) = cell.split_once('@') {
         for part in local.split(['.', '_', '-', '+']) {
-            let p = fold_unicode_canonical(part.trim());
-            if p.chars().count() >= 4
-                && p.chars().any(char::is_alphabetic)
-                && !schema_words.contains(&p)
-                && !allowed_tokens.contains(&p)
-            {
-                out.push(p);
-            }
+            push_word(part.trim());
+        }
+        let domain = domain.trim();
+        let folded = fold_unicode_canonical(domain);
+        if folded.contains('.')
+            && folded.len() >= 5
+            && !GENERIC_EMAIL_DOMAINS.contains(&folded.as_str())
+            && !public.contains_part(&folded)
+        {
+            out.push((folded, domain.to_owned()));
         }
         return out;
     }
-
-    // Split multi-part personal names or identifiers on whitespace (keep >= 4-char alpha parts).
-    if cell.contains(char::is_whitespace) {
-        for raw_part in cell.split_whitespace() {
-            let trimmed = raw_part.trim_matches(|c: char| !c.is_alphanumeric());
-            let p = fold_unicode_canonical(trimmed);
-            if p.chars().count() >= 4
-                && p.chars().any(char::is_alphabetic)
-                && !schema_words.contains(&p)
-                && !allowed_tokens.contains(&p)
-            {
-                out.push(p);
-            }
+    // Split multi-part personal names or identifiers into words (keep >= 4-char alpha parts).
+    if split_name(cell).nth(1).is_some() {
+        for part in split_name(cell) {
+            push_word(part.trim_matches(|c: char| !c.is_alphanumeric()));
         }
     }
     out
@@ -3231,8 +3721,12 @@ Carol Zhang,07030,7712,555-44-3322,(555) 881-0011,1991-07-04,987654.25,carol.che
             "Account 4552 1009 8871".to_owned(),
             "billing@whitfield-family.example".to_owned(),
         ];
-        let merged =
-            tiny_gate.with_context_cells("pdf_context", &context, &AirlockConfig::default());
+        let merged = tiny_gate.with_context_cells(
+            "pdf_context",
+            &context,
+            &[(&tiny, &tiny_prof)],
+            &AirlockConfig::default(),
+        );
         assert!(merged.is_unprotected());
         assert!(is_block(&merged, "the customer is MARGARET WHITFIELD"));
 

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Safe WebAssembly (wasm32-wasip1) JSON-RPC bridge for smokeglass-core in the zero-server browser app"
 
 [[bin]]
@@ -14,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 smokeglass-core = { path = "../core" }
+smokeglass-workbook = { path = "../workbook" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

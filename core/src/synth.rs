@@ -10,7 +10,8 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::profile::{ColumnType, TableProfile};
+use crate::formats::{DateFormat, NumberFormat};
+use crate::profile::{ColumnProfile, ColumnType, TableProfile};
 
 /// A single typed synthetic cell generated purely from a frosted `ColumnProfile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +118,45 @@ impl SyntheticTable {
     }
 }
 
+/// Replace sample values that can keep colliding with real cells. A long column can hold every number
+/// of its range, so numbers become the coarse bounds that are in the envelope anyway. Dates become
+/// null: a column of codes can hold every year that sample dates use.
+pub fn use_safe_samples(table: &mut SyntheticTable, profile: &TableProfile) {
+    for (row_idx, row) in table.rows.iter_mut().enumerate() {
+        for ((_, value), col) in row.cells.iter_mut().zip(&profile.columns) {
+            if col.inferred_type == ColumnType::Date {
+                *value = SyntheticValue::Null;
+                continue;
+            }
+            let bound = if row_idx.is_multiple_of(2) {
+                col.coarse_min
+            } else {
+                col.coarse_max
+            };
+            let Some(bound) = bound.filter(|_| *value != SyntheticValue::Null) else {
+                continue;
+            };
+            *value = match (
+                col.inferred_type,
+                col.format_hint.as_deref().and_then(NumberFormat::from_hint),
+            ) {
+                (ColumnType::Integer, _) => SyntheticValue::Integer(bound as i64),
+                (ColumnType::Float, Some(format)) => SyntheticValue::Text(format.render(bound)),
+                (ColumnType::Float, None) => SyntheticValue::Float(bound),
+                _ => continue,
+            };
+        }
+    }
+}
+
+fn short_year_format(col: &ColumnProfile) -> Option<DateFormat> {
+    col.format_hint
+        .as_deref()
+        .filter(|_| col.inferred_type == ColumnType::Date)
+        .and_then(DateFormat::from_hint)
+        .filter(DateFormat::has_short_year)
+}
+
 /// Generate a typed, deterministic `SyntheticTable` purely from a frosted `TableProfile`.
 #[must_use]
 pub fn generate_synthetic_table(
@@ -137,7 +177,7 @@ pub fn generate_synthetic_table(
             }
             let val = match col.inferred_type {
                 ColumnType::IdentifierRedacted => {
-                    SyntheticValue::Text(format!("SYNTH_ID_{:04}", row_idx + 1))
+                    SyntheticValue::Text(format!("SYNTH_ID_{}", row_letters(row_idx)))
                 }
                 ColumnType::Integer => {
                     let lo = col.coarse_min.unwrap_or(0.0) as i64;
@@ -172,16 +212,29 @@ pub fn generate_synthetic_table(
                     } else {
                         0.0
                     };
-                    SyntheticValue::Float(rounded)
+                    match col.format_hint.as_deref().and_then(NumberFormat::from_hint) {
+                        Some(format) => SyntheticValue::Text(format.render(rounded)),
+                        None => SyntheticValue::Float(rounded),
+                    }
                 }
                 ColumnType::Boolean => SyntheticValue::Bool(rng.next_u64().is_multiple_of(2)),
                 ColumnType::Date => {
                     // Use future sentinel years (2090..=2099) so synthetic dates never collide
-                    // with real historical or current-year records.
-                    let year = 2090 + (rng.next_u64() % 10);
-                    let month = (rng.next_u64() % 12) + 1;
-                    let day = (rng.next_u64() % 28) + 1;
-                    SyntheticValue::Text(format!("{year:04}-{month:02}-{day:02}"))
+                    // with real historical or current-year records. With two digits those would
+                    // read as the 1990s, so such columns use 50 to 59, which few records have.
+                    let first_year = if short_year_format(col).is_some() {
+                        2050
+                    } else {
+                        2090
+                    };
+                    let year = first_year + (rng.next_u64() % 10) as u16;
+                    let month = (rng.next_u64() % 12) as u8 + 1;
+                    let day = (rng.next_u64() % 28) as u8 + 1;
+                    let format = col.format_hint.as_deref().and_then(DateFormat::from_hint);
+                    SyntheticValue::Text(format.map_or_else(
+                        || format!("{year:04}-{month:02}-{day:02}"),
+                        |f| f.render((year, month, day)),
+                    ))
                 }
                 ColumnType::Categorical => {
                     if col.allowed_categories.is_empty() {
@@ -201,6 +254,20 @@ pub fn generate_synthetic_table(
     }
 
     SyntheticTable { seed, rows }
+}
+
+/// `A`, `B`, ..., `Z`, `AA`, ... for sample identifiers. A number would do the same job, but
+/// `SYNTH_ID_0002` contains the store number `0002`, and then the Airlock blocks the envelope.
+fn row_letters(mut index: usize) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push(char::from(b'A' + (index % 26) as u8));
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    letters.iter().rev().collect()
 }
 
 /// Generate `row_count` deterministic synthetic string rows purely from a frosted `TableProfile`.
