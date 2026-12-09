@@ -301,6 +301,62 @@ fn hook_protects_files_from_tools_under_every_name() -> TestResult {
     Ok(())
 }
 
+/// The folder a project is in is often reached through a link: on macOS every temporary folder
+/// is. A file in `.smokeglass/` is protected there as well, also one that does not exist yet.
+#[cfg(unix)]
+#[test]
+fn hook_protects_the_state_folder_of_a_project_reached_through_a_link() -> TestResult {
+    let dir = project()?;
+    let elsewhere = tempfile::tempdir()?;
+    let link = elsewhere.path().join("work");
+    std::os::unix::fs::symlink(dir.path(), &link)?;
+    let before = |tool: &str, input: Value| {
+        hook(
+            &link,
+            "PreToolUse",
+            &json!({"tool_name": tool, "tool_input": input}),
+        )
+    };
+    for (tool, input) in [
+        // Not written yet: neither the file nor the folder it will be in exists.
+        (
+            "Read",
+            json!({"file_path": ".smokeglass/results/run-1/result.csv"}),
+        ),
+        (
+            "Read",
+            json!({"file_path": link.join(".smokeglass/results/run-1/result.csv")}),
+        ),
+        (
+            "Write",
+            json!({"file_path": ".smokeglass/new/deep/labels.json", "content": "{}"}),
+        ),
+        (
+            "Read",
+            json!({"file_path": "data/../.smokeglass/./results/later.csv"}),
+        ),
+        // And what does exist, by the link and by its real place.
+        ("Read", json!({"file_path": ".smokeglass/labels.json"})),
+        ("Read", json!({"file_path": "data/customers.csv"})),
+        (
+            "Read",
+            json!({"file_path": dir.path().join("data/customers.csv")}),
+        ),
+    ] {
+        let answer = before(tool, input.clone())?;
+        assert!(is_denied(answer.as_ref()), "{tool} {input}");
+    }
+    // A file beside them that does not exist yet is nobody's secret.
+    for input in [
+        json!({"file_path": "notes/new.txt"}),
+        json!({"file_path": link.join("smokeglass-notes/result.csv")}),
+    ] {
+        let answer = before("Read", input.clone())?;
+        assert!(!is_denied(answer.as_ref()), "{input}");
+    }
+    Ok(())
+}
+
 #[test]
 fn hook_withholds_records_from_tool_results_and_stops_on_failures() -> TestResult {
     let dir = project()?;

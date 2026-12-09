@@ -193,24 +193,43 @@ impl Project {
     }
 }
 
-/// Follow links where possible, otherwise clean up `.` and `..` by hand.
+/// Follow links as far as the path exists, and clean up `.` and `..` in the rest by hand.
+///
+/// A file that does not exist yet has to be found too: `.smokeglass/results/run-9/result.csv` is
+/// protected before the run that writes it. So the deepest folder that does exist says where the
+/// path really is. Stopping at the parent was not enough: a project reached through a link, as
+/// every temporary folder on macOS is, gave a path that no longer began with its own state folder.
 fn resolve(path: &Path) -> PathBuf {
     if let Ok(real) = fs::canonicalize(path) {
         return real;
     }
-    let mut out = PathBuf::new();
+    let mut clean = PathBuf::new();
     for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                clean.pop();
             }
-            other => out.push(other),
+            other => clean.push(other),
         }
     }
-    match (out.parent().map(fs::canonicalize), out.file_name()) {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => out,
+    // What comes after the deepest existing folder does not exist, so it has no links to follow.
+    let mut missing = Vec::new();
+    let mut existing = clean.as_path();
+    loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |path, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return clean,
+        }
     }
 }
 
