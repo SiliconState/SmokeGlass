@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use smokeglass_core::{
     AirlockConfig, AirlockGate, AirlockGateSnapshot, CheckedEnvelope, EgressLogRecord,
     EgressPurpose, EgressVerdict, LabelBook, LabelPolicy, LeakMatch, PrivacyReceipt, PrivateLabel,
-    ProfileConfig, RawTable, ReportConfig, SpindleBundleInput, SpindleOutputArtifact,
-    SpindleTableSummary, TableProfile, build_spindle_bundle, looks_like_prompt_injection,
-    parse_csv, parse_tsv, private_title_text, profile_workspace, prompts, render_html_report,
-    scrub_traceback, sha256_hex, write_csv,
+    ProfileConfig, RawTable, ReadColumn, ReadReport, ReportConfig, SpindleBundleInput,
+    SpindleOutputArtifact, SpindleTableSummary, TableProfile, build_spindle_bundle,
+    collect_read_columns, looks_like_prompt_injection, parse_csv, parse_tsv, private_title_text,
+    profile_workspace, prompts, read_and_gate, render_html_report, scrub_traceback, sha256_hex,
+    show_read_columns, write_csv,
 };
 use smokeglass_workbook::{Workbook, WorkbookError};
 
@@ -86,6 +87,9 @@ enum RpcRequest {
         /// Columns (`table.column`) whose real category labels the user chose to show.
         #[serde(default)]
         release_columns: Vec<String>,
+        /// Columns (`table.column`) the user lets the AI read (`SPEC.md` §2.7).
+        #[serde(default)]
+        read_columns: Vec<String>,
         /// Stand-ins handed out earlier in this session, so they keep their numbers.
         #[serde(default)]
         labels: LabelBook,
@@ -96,12 +100,17 @@ enum RpcRequest {
         tables: Vec<TableInput>,
         #[serde(default)]
         use_session_gate: bool,
+        /// The cells around the tables, when the gate is built from `tables`.
+        #[serde(default)]
+        context_cells: Vec<String>,
         #[serde(default)]
         k_anonymity_threshold: Option<usize>,
         #[serde(default)]
         strict: Option<bool>,
         #[serde(default)]
         release_columns: Vec<String>,
+        #[serde(default)]
+        read_columns: Vec<String>,
         #[serde(default)]
         labels: LabelBook,
         texts: Vec<String>,
@@ -138,6 +147,12 @@ enum RpcRequest {
         k_anonymity_threshold: Option<usize>,
         #[serde(default)]
         strict: Option<bool>,
+        /// Columns whose labels are shown as they are, when the gate is built from `tables`.
+        #[serde(default)]
+        release_columns: Vec<String>,
+        /// Columns the user lets the AI read, when the gate is built from `tables`.
+        #[serde(default)]
+        read_columns: Vec<String>,
         #[serde(default)]
         seq: Option<u64>,
         #[serde(default)]
@@ -161,6 +176,12 @@ enum RpcRequest {
         k_anonymity_threshold: Option<usize>,
         #[serde(default)]
         strict: Option<bool>,
+        /// Columns whose labels are shown as they are, when the gate is built from `tables`.
+        #[serde(default)]
+        release_columns: Vec<String>,
+        /// Columns the user lets the AI read, when the gate is built from `tables`.
+        #[serde(default)]
+        read_columns: Vec<String>,
     },
     /// Read an Excel or OpenDocument workbook into one CSV text per visible sheet.
     ReadWorkbook {
@@ -226,6 +247,8 @@ struct ProfileResponse<'a> {
     unguarded_columns: &'a [String],
     /// Local only: what every stand-in stands for.
     labels: &'a [PrivateLabel],
+    /// Local only: what became of each column the user lets the AI read.
+    read_columns: Vec<ReadReport>,
     self_check_verdict: String,
     self_check_leaks: Vec<LeakMatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,12 +394,59 @@ struct Options {
 }
 
 impl Options {
-    fn new(k: Option<usize>, strict: Option<bool>, release_columns: Vec<String>) -> Self {
+    fn new(
+        k: Option<usize>,
+        strict: Option<bool>,
+        release_columns: Vec<String>,
+        read_columns: Vec<String>,
+    ) -> Self {
+        // In one order, so that a request names the same choice however it lists the columns.
+        let sorted = |mut columns: Vec<String>| {
+            columns.sort_unstable();
+            columns.dedup();
+            columns
+        };
         Self {
             k: k.unwrap_or(5).max(1),
             strict: strict.unwrap_or(false),
-            labels: LabelPolicy { release_columns },
+            labels: LabelPolicy {
+                release_columns: sorted(release_columns),
+                read_columns: sorted(read_columns),
+            },
         }
+    }
+
+    /// The tables' profiles, the columns the user lets the AI read per table, and the Airlock gate,
+    /// as `read_and_gate` settles and builds them (`SPEC.md` §2.7): a value that holds one that stays
+    /// protected is left out, and a label of a read column that may go is shown as it is.
+    fn prepare(
+        &self,
+        parsed: &[(String, RawTable)],
+        book: &mut LabelBook,
+        context_cells: &[String],
+    ) -> (Vec<TableProfile>, Vec<Vec<ReadColumn>>, AirlockGate) {
+        let profiles = self.profile(parsed, book);
+        let mut read: Vec<Vec<ReadColumn>> = parsed
+            .iter()
+            .map(|(name, raw)| collect_read_columns(name, raw, &self.labels))
+            .collect();
+        let mut all: Vec<ReadColumn> = read.iter().flatten().cloned().collect();
+        let raws: Vec<&RawTable> = parsed.iter().map(|(_, raw)| raw).collect();
+        let (profiles, gate) = read_and_gate(
+            &raws,
+            &profiles,
+            book,
+            context_cells,
+            &self.airlock(),
+            &mut all,
+        );
+        let mut settled = all.into_iter();
+        for column in read.iter_mut().flatten() {
+            if let Some(done) = settled.next() {
+                *column = done;
+            }
+        }
+        (profiles, read, gate)
     }
 
     fn airlock(&self) -> AirlockConfig {
@@ -419,22 +489,6 @@ fn flagged_names(parsed: &[(String, RawTable)], profiles: &[TableProfile]) -> Ve
     flagged
 }
 
-fn build_gate(
-    parsed: &[(String, RawTable)],
-    profiles: &[TableProfile],
-    options: &Options,
-    context_cells: &[String],
-) -> AirlockGate {
-    let config = options.airlock();
-    let tables = pair_tables(parsed, profiles);
-    AirlockGate::from_tables(&tables, &config).with_context_cells(
-        "local_context",
-        context_cells,
-        &tables,
-        &config,
-    )
-}
-
 /// Resolve the Airlock gate for an inspection: the session snapshot when provided (fast path),
 /// otherwise a full parse + profile + index of the supplied tables.
 fn resolve_gate(
@@ -448,8 +502,7 @@ fn resolve_gate(
         return Ok((Vec::new(), gate));
     }
     let parsed = parse_raw_tables(tables)?;
-    let profiles = options.profile(&parsed, &mut LabelBook::default());
-    let gate = build_gate(&parsed, &profiles, options, context_cells);
+    let (profiles, _, gate) = options.prepare(&parsed, &mut LabelBook::default(), context_cells);
     Ok((flagged_names(&parsed, &profiles), gate))
 }
 
@@ -475,16 +528,19 @@ struct RetainedAirlock {
     /// holds these, so dropping them would save nothing.
     parsed: Vec<(String, RawTable)>,
     profiles: Vec<TableProfile>,
+    /// The columns the user lets the AI read, which masking leaves as they are.
+    read: Vec<ReadColumn>,
 }
 
 impl WorkerGate {
     /// The retained gate, if it was built with the same `k` and `strict`.
-    fn get(&self, k: usize, strict: bool) -> Result<&RetainedAirlock, &'static str> {
+    /// The kept gate, if it was built with exactly `options`: what is private depends on all of them.
+    fn get(&self, options: &Options) -> Result<&RetainedAirlock, &'static str> {
         let retained = self
             .0
             .as_ref()
             .ok_or("no Airlock gate retained in this WASM instance")?;
-        if (retained.options.k, retained.options.strict) != (k, strict) {
+        if retained.options != *options {
             return Err("retained Airlock gate options do not match request");
         }
         Ok(retained)
@@ -532,6 +588,7 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             retain_session_gate,
             context_cells,
             release_columns,
+            read_columns,
             mut labels,
         } => {
             if retain_session_gate {
@@ -547,13 +604,30 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 Ok(p) => p,
                 Err(msg) => return err_json(&msg),
             };
-            let options = Options::new(k_anonymity_threshold, strict, release_columns);
-            let profiles = options.profile(&parsed, &mut labels);
+            let options =
+                Options::new(k_anonymity_threshold, strict, release_columns, read_columns);
+            let (profiles, read, gate) = options.prepare(&parsed, &mut labels, &context_cells);
             let flagged_headers = flagged_names(&parsed, &profiles);
-            let gate = build_gate(&parsed, &profiles, &options, &context_cells);
+            let all_read: Vec<ReadColumn> = read.iter().flatten().cloned().collect();
+            let mut read_reports = Vec::new();
+            let mut listed = show_read_columns(&gate, &all_read).into_iter();
+            let shown: Vec<Vec<_>> = read
+                .iter()
+                .map(|columns| {
+                    columns
+                        .iter()
+                        .filter_map(|_| listed.next())
+                        .map(|(shown, report)| {
+                            read_reports.push(report);
+                            shown
+                        })
+                        .collect()
+                })
+                .collect();
 
-            let built = match CheckedEnvelope::build(
+            let built = match CheckedEnvelope::build_with_shown(
                 &profiles,
+                &shown,
                 &gate,
                 synthetic_rows.unwrap_or(5),
                 seed.unwrap_or(42),
@@ -561,6 +635,13 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 Ok(built) => built,
                 Err(e) => return err_json(&format!("serialize envelope: {e}")),
             };
+            if built.real_values_left_out {
+                // Together the values spelled something protected, so none of them is listed.
+                for report in &mut read_reports {
+                    report.shown = 0;
+                    report.cut = 0;
+                }
+            }
             let envelope = match &built.workspace {
                 Some(workspace) => serde_json::to_value(workspace),
                 None => serde_json::to_value(built.tables.first()),
@@ -586,6 +667,7 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                 unprotected: gate.is_unprotected(),
                 unguarded_columns: gate.unguarded_columns(),
                 labels: labels.labels(),
+                read_columns: read_reports,
                 self_check_verdict,
                 self_check_leaks,
                 gate_snapshot: include_gate_snapshot.then(|| gate.to_snapshot()),
@@ -597,6 +679,7 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                     gate,
                     parsed,
                     profiles,
+                    read: all_read,
                 });
             }
             response
@@ -604,18 +687,20 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
         RpcRequest::MaskText {
             tables,
             use_session_gate,
+            context_cells,
             k_anonymity_threshold,
             strict,
             release_columns,
+            read_columns,
             mut labels,
             texts,
         } => {
-            let options = Options::new(k_anonymity_threshold, strict, release_columns);
+            let options =
+                Options::new(k_anonymity_threshold, strict, release_columns, read_columns);
             let owned;
-            let (parsed, profiles) = if use_session_gate {
-                match worker_gate.get(options.k, options.strict) {
-                    Ok(r) if r.options == options => (&r.parsed, &r.profiles),
-                    Ok(_) => return err_json("retained Airlock gate options do not match request"),
+            let (parsed, profiles, read) = if use_session_gate {
+                match worker_gate.get(&options) {
+                    Ok(r) => (&r.parsed, &r.profiles, &r.read),
                     Err(msg) => return err_json(msg),
                 }
             } else {
@@ -623,15 +708,16 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
                     Ok(p) => p,
                     Err(msg) => return err_json(&msg),
                 };
-                let profiles = options.profile(&parsed, &mut labels);
-                owned = (parsed, profiles);
-                (&owned.0, &owned.1)
+                let (profiles, read, _) = options.prepare(&parsed, &mut labels, &context_cells);
+                let read: Vec<ReadColumn> = read.into_iter().flatten().collect();
+                owned = (parsed, profiles, read);
+                (&owned.0, &owned.1, &owned.2)
             };
             let pairs = pair_tables(parsed, profiles);
             let config = options.airlock();
             let texts = texts
                 .iter()
-                .map(|text| labels.mask_text(text, &pairs, &config))
+                .map(|text| labels.mask_text_with_read(text, &pairs, &config, read))
                 .collect();
             ok_json(MaskTextResponse {
                 texts,
@@ -674,15 +760,18 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             model,
             k_anonymity_threshold,
             strict,
+            release_columns,
+            read_columns,
             seq,
             timestamp_utc,
             purpose,
             provider,
         } => {
-            let options = Options::new(k_anonymity_threshold, strict, Vec::new());
+            let options =
+                Options::new(k_anonymity_threshold, strict, release_columns, read_columns);
             let owned;
             let (flagged_headers, gate) = if use_session_gate {
-                match worker_gate.get(options.k, options.strict) {
+                match worker_gate.get(&options) {
                     Ok(retained) => (retained.flagged_headers.clone(), &retained.gate),
                     Err(msg) => return err_json(msg),
                 }
@@ -730,11 +819,14 @@ fn handle_session_request(raw_json: &str, worker_gate: &mut WorkerGate) -> Strin
             raw_stderr,
             k_anonymity_threshold,
             strict,
+            release_columns,
+            read_columns,
         } => {
-            let options = Options::new(k_anonymity_threshold, strict, Vec::new());
+            let options =
+                Options::new(k_anonymity_threshold, strict, release_columns, read_columns);
             let owned;
             let gate = if use_session_gate {
-                match worker_gate.get(options.k, options.strict) {
+                match worker_gate.get(&options) {
                     Ok(retained) => &retained.gate,
                     Err(msg) => return err_json(msg),
                 }
@@ -1137,6 +1229,133 @@ C-006,SecretLab,987654.25,vip@stealth.test
             })
             .collect();
         build_stored_zip(&entries).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_kept_gate_answers_only_for_the_choices_it_was_built_with() -> Result<(), String> {
+        let csv = "order_id,customer,referrer,amount\nORD-1,Alice Vance,Hugo Brandt,120.50\n\
+                   ORD-2,Bob Chen,Ines Okafor,980.00\nORD-3,Carla Diaz,Bob Chen,77.25\n";
+        let tables = serde_json::json!([{"name": "orders.csv", "format": "csv", "content": csv}]);
+        // One WASM instance, which keeps the gate between requests.
+        let kept = RefCell::new(WorkerGate::default());
+        let call = |request: serde_json::Value| -> Result<serde_json::Value, String> {
+            let response = handle_session_request(&request.to_string(), &mut kept.borrow_mut());
+            serde_json::from_str(&response).map_err(|e| e.to_string())
+        };
+        let read = serde_json::json!(["orders.csv.customer"]);
+        let profile = call(serde_json::json!({
+            "op": "profile",
+            "tables": tables,
+            "read_columns": read,
+            "retain_session_gate": true
+        }))?;
+        assert_eq!(profile["ok"], true);
+        let question = "What did Alice Vance buy?";
+        for (op, extra) in [
+            ("inspect_outbound", serde_json::json!({"payload": question})),
+            (
+                "scrub_traceback",
+                serde_json::json!({"raw_stderr": "KeyError: 'x'"}),
+            ),
+            ("mask_text", serde_json::json!({"texts": [question]})),
+        ] {
+            let ask = |read_columns: serde_json::Value, release_columns: serde_json::Value| {
+                let mut request = extra.clone();
+                request["op"] = serde_json::json!(op);
+                request["use_session_gate"] = serde_json::json!(true);
+                request["read_columns"] = read_columns;
+                request["release_columns"] = release_columns;
+                call(request)
+            };
+            // The same choice, also named twice, uses the kept gate.
+            let same = ask(
+                serde_json::json!(["orders.csv.customer", "orders.csv.customer"]),
+                serde_json::json!([]),
+            )?;
+            assert_eq!(same["ok"], true, "{op}: {same}");
+            // Another choice is refused instead of answered by a gate built for something else.
+            for (read_columns, release_columns) in [
+                (serde_json::json!([]), serde_json::json!([])),
+                (
+                    serde_json::json!(["orders.csv.referrer"]),
+                    serde_json::json!([]),
+                ),
+                (read.clone(), serde_json::json!(["orders.csv.referrer"])),
+            ] {
+                let other = ask(read_columns, release_columns)?;
+                assert_eq!(other["ok"], false, "{op}: {other}");
+                assert_eq!(
+                    other["error"], "retained Airlock gate options do not match request",
+                    "{op}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_the_ai_may_read_is_listed_and_goes_out_as_typed() -> Result<(), String> {
+        let csv = "\
+order_id,customer,referrer,amount
+ORD-1,Alice Vance,Hugo Brandt,120.50
+ORD-2,Bob Chen,Ines Okafor,980.00
+ORD-3,Carla Diaz,Bob Chen,77.25
+ORD-4,Alice Vance,Hugo Brandt,310.40
+";
+        let tables = serde_json::json!([{"name": "orders.csv", "format": "csv", "content": csv}]);
+        let call = |request: serde_json::Value| -> Result<serde_json::Value, String> {
+            serde_json::from_str(&handle_request(&request.to_string())).map_err(|e| e.to_string())
+        };
+        let profile = call(serde_json::json!({
+            "op": "profile",
+            "tables": tables,
+            "read_columns": ["orders.csv.customer"],
+            "include_gate_snapshot": true
+        }))?;
+        let result = &profile["result"];
+        assert_eq!(result["self_check_verdict"], "allow");
+        let shown = &result["envelope"]["real_values"][0];
+        assert_eq!(shown["column"], "customer");
+        assert_eq!(
+            shown["values"],
+            serde_json::json!(["Alice Vance", "Bob Chen", "Carla Diaz"])
+        );
+        assert!(shown.get("other_count").is_none());
+        let report = &result["read_columns"][0];
+        assert_eq!(
+            (&report["distinct"], &report["shown"]),
+            (&serde_json::json!(3), &serde_json::json!(3))
+        );
+
+        let snapshot = result["gate_snapshot"].clone();
+        for (payload, verdict) in [
+            ("What did Alice Vance buy?", "allow"),
+            ("Who did Hugo Brandt refer?", "block"),
+        ] {
+            let inspected = call(serde_json::json!({
+                "op": "inspect_outbound",
+                "gate_snapshot": snapshot,
+                "payload": payload
+            }))?;
+            assert_eq!(inspected["result"]["verdict"], verdict, "{payload}");
+            // The same verdict when the gate is built from the tables.
+            let rebuilt = call(serde_json::json!({
+                "op": "inspect_outbound",
+                "tables": tables,
+                "read_columns": ["orders.csv.customer"],
+                "payload": payload
+            }))?;
+            assert_eq!(rebuilt["result"]["verdict"], verdict, "{payload}");
+        }
+
+        let masked = call(serde_json::json!({
+            "op": "mask_text",
+            "tables": tables,
+            "read_columns": ["orders.csv.customer"],
+            "texts": ["What did Alice Vance buy?"]
+        }))?;
+        assert_eq!(masked["result"]["texts"][0], "What did Alice Vance buy?");
+        Ok(())
     }
 
     #[test]

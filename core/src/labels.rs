@@ -24,6 +24,7 @@ use crate::profile::{
     ColumnType, ProfileConfig, RawTable, TableProfile, looks_like_pii, looks_like_prompt_injection,
     profile_with_withheld_labels,
 };
+use crate::shown::ReadColumn;
 use crate::vocab::header_words;
 
 /// Longest value, in words, that is recognized inside a question.
@@ -53,21 +54,36 @@ pub struct PrivateLabel {
     pub column: String,
 }
 
-/// Which columns may show their real category labels, as `column` or `table.column`
-/// (case-insensitive). Labels that look like personal identifiers or instructions stay hidden even
-/// then.
+/// What the user chose to show the AI, by column, as `column` or `table.column` (case-insensitive).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelPolicy {
+    /// Columns whose real category labels are shown. Labels that look like personal identifiers or
+    /// instructions stay hidden even then.
     #[serde(default)]
     pub release_columns: Vec<String>,
+    /// Columns the AI may read (`docs/SPEC.md` §2.7): their values are listed in the envelope
+    /// (`shown.rs`), and a label that is one of those values is shown as it is
+    /// (`reveal_read_labels`), even when it looks like a personal identifier.
+    #[serde(default)]
+    pub read_columns: Vec<String>,
+}
+
+fn names_column(list: &[String], table: &str, column: &str) -> bool {
+    list.iter().any(|r| {
+        let r = r.trim();
+        r.eq_ignore_ascii_case(column) || r.eq_ignore_ascii_case(&format!("{table}.{column}"))
+    })
 }
 
 impl LabelPolicy {
     fn releases(&self, table: &str, column: &str) -> bool {
-        self.release_columns.iter().any(|r| {
-            let r = r.trim();
-            r.eq_ignore_ascii_case(column) || r.eq_ignore_ascii_case(&format!("{table}.{column}"))
-        })
+        names_column(&self.release_columns, table, column)
+    }
+
+    /// True when the user lets the AI read this column.
+    #[must_use]
+    pub fn reads(&self, table: &str, column: &str) -> bool {
+        names_column(&self.read_columns, table, column)
     }
 
     /// Entries that match no column, so a typo is reported instead of silently ignored.
@@ -75,13 +91,13 @@ impl LabelPolicy {
     pub fn unmatched(&self, tables: &[(&str, &RawTable)]) -> Vec<String> {
         self.release_columns
             .iter()
+            .chain(&self.read_columns)
             .filter(|r| {
-                let one = Self {
-                    release_columns: vec![(*r).clone()],
-                };
-                !tables
-                    .iter()
-                    .any(|(name, raw)| raw.headers.iter().any(|h| one.releases(name, h)))
+                !tables.iter().any(|(name, raw)| {
+                    raw.headers
+                        .iter()
+                        .any(|h| names_column(std::slice::from_ref(*r), name, h))
+                })
             })
             .cloned()
             .collect()
@@ -136,6 +152,44 @@ pub fn profile_workspace(
             profile
         })
         .collect()
+}
+
+/// In the columns the user lets the AI read, show the labels that are among the column's values
+/// that may go (`settle_read_columns`) as they are, in place of their stand-ins. A label that holds
+/// a value that stays protected keeps its stand-in, so it can never make that value public as an
+/// approved label would (`docs/SPEC.md` §2.7, §3.1).
+pub fn reveal_read_labels(profiles: &mut [TableProfile], book: &LabelBook, read: &[ReadColumn]) {
+    for profile in profiles {
+        for col in &mut profile.columns {
+            let Some(column) = read
+                .iter()
+                .find(|r| r.table == profile.table_name && r.column == col.name)
+            else {
+                continue;
+            };
+            if !col.private_labels {
+                continue;
+            }
+            let public: FxHashSet<&str> =
+                column.public_values().iter().map(String::as_str).collect();
+            // A stand-in means one value, wherever it was first handed out.
+            let value_of =
+                |placeholder: &str| book.labels.iter().find(|l| l.placeholder == placeholder);
+            let mut real = Vec::new();
+            let mut stand_ins = Vec::new();
+            for label in col.allowed_categories.drain(..) {
+                match value_of(&label) {
+                    Some(l) if public.contains(l.value.as_str()) => real.push(l.value.clone()),
+                    Some(_) => stand_ins.push(label),
+                    None => real.push(label),
+                }
+            }
+            real.sort();
+            col.private_labels = !stand_ins.is_empty();
+            col.allowed_categories = real;
+            col.allowed_categories.extend(stand_ins);
+        }
+    }
 }
 
 /// Lookups into a `LabelBook` while placeholders are handed out.
@@ -250,11 +304,23 @@ impl LabelBook {
         tables: &[(&RawTable, &TableProfile)],
         config: &AirlockConfig,
     ) -> String {
+        self.mask_text_with_read(text, tables, config, &[])
+    }
+
+    /// Like `mask_text`, leaving the values of the columns the user lets the AI read as they are
+    /// (`shown.rs`), wherever that text stands.
+    pub fn mask_text_with_read(
+        &mut self,
+        text: &str,
+        tables: &[(&RawTable, &TableProfile)],
+        config: &AirlockConfig,
+        read: &[ReadColumn],
+    ) -> String {
         let index = SpanIndex::new(text);
         if index.is_empty() {
             return text.to_owned();
         }
-        let public = PublicValues::from_tables(tables);
+        let public = PublicValues::from_tables_with_read(tables, read);
         let mut hits: Vec<Hit> = Vec::new();
         // A value is reported once, from the first column that holds it.
         let mut seen: BTreeSet<(LabelKind, usize, usize)> = BTreeSet::new();
@@ -727,6 +793,7 @@ mod tests {
         let raw = parse_csv(csv).map_err(|e| e.to_string())?;
         let policy = LabelPolicy {
             release_columns: release.iter().map(|r| (*r).to_owned()).collect(),
+            ..LabelPolicy::default()
         };
         let mut book = LabelBook::default();
         let profile = profile_workspace(
@@ -870,6 +937,7 @@ mod tests {
         assert!(envelope.contains("SG_NOTE_"));
         let policy = LabelPolicy {
             release_columns: vec!["site".to_owned(), "stie".to_owned()],
+            ..LabelPolicy::default()
         };
         assert_eq!(policy.unmatched(&[("visits.csv", &c.raw)]), ["stie"]);
         Ok(())

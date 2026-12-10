@@ -1,0 +1,19 @@
+# Response headers for hosts that read this file (Cloudflare). The page also guards
+# itself where headers cannot be set, but a <meta> policy cannot stop framing.
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/
+  Content-Security-Policy: frame-ancestors 'none'
+  X-Frame-Options: DENY
+
+/index.html
+  Content-Security-Policy: frame-ancestors 'none'
+  X-Frame-Options: DENY
+
+/offline-worker.mjs
+  Content-Security-Policy: default-src 'none'; connect-src 'none'; script-src 'self'
+
+/airlock-worker.mjs
+  Content-Security-Policy: default-src 'none'; connect-src 'none'; script-src 'self' 'wasm-unsafe-eval'

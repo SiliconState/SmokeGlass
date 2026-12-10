@@ -24,11 +24,13 @@ The query the AI wrote runs on the real data in the browser. The answer appears 
 
 **Fixed without asking.** There are no warnings to act on. A column, file or sheet name that looks like private data, or repeats a value from the file, gets a neutral name for the AI (`col_3`, `dataset_1.csv`), while the page keeps showing you your own. A file of very short values turns on the stricter check by itself. A note under the sheet says what was done.
 
+**Let the AI read a column you judge harmless.** Click a column name, on your side of the sheet or on the glass. A card says what the AI gets of that column and shows its most common values. "Let the AI read it" wipes the glass clear over the column: the AI then gets a list of its real values (up to 40, never rows), and questions that name them go as you type them. Every other value stays protected. A value that holds a protected one, or reads like an instruction to the AI, stays out, and the card says how many. "Hide it from the AI again" puts the glass back. The choice is forgotten when the file is removed or changes. If nothing else in the file is long enough for the check to recognize, the column stays hidden, and the card says why.
+
 **If the query fails**, you see the real error and, next to it, everything the AI would be told about it. A request to fix it can be copied or sent, up to two times.
 
 **Check it yourself.** "See exactly what it gets" on the glass opens a panel:
 
-- **Column by column**, with a button per column that shows the AI the real labels instead of stand-ins, if you decide they are harmless.
+- **Column by column**, each with the same choice to let the AI read it.
 - **The exact text**, which you can edit. Every change is checked.
 - **As data**, the description as it is sent.
 - **Try to sneak one past**: a real value from your file in 16 disguises, each checked by the real scanner. For a name, 12 are caught. The other four are known limits, and the panel says so and why that does not matter for what SmokeGlass sends.
@@ -68,11 +70,19 @@ Then open `http://127.0.0.1:8080/`. It starts on the example.
 
 The app is static files and works from any folder of a site.
 
-**GitHub Pages:** in the repository, set **Settings > Pages > Source** to **GitHub Actions** once. After that, [`pages.yml`](../.github/workflows/pages.yml) builds the WASM, runs the tests and publishes the app whenever `main` changes in `web/`, `core/` or `wasm/`.
+**Cloudflare (free plan):** [`wrangler.jsonc`](../wrangler.jsonc) in the repository root serves `web/` as static files. From the root, sign in once with `npx wrangler login`, then publish with:
+
+```sh
+npx wrangler deploy
+```
+
+The app is then at `https://smokeglass.<your-subdomain>.workers.dev`. [`web/_headers`](_headers) sends the response headers listed below, and [`web/.assetsignore`](.assetsignore) keeps the tests, build script and this file off the site. To try the site exactly as Cloudflare serves it, run `npx wrangler dev` instead.
+
+**GitHub Pages:** in the repository, set **Settings > Pages > Source** to **GitHub Actions** once. After that, [`pages.yml`](../.github/workflows/pages.yml) builds the WASM, runs the tests and publishes the app whenever `main` changes in `web/`, `core/`, `workbook/` or `wasm/`.
 
 **Anywhere else:** copy the contents of `web/`. There is no bundler and no build step, because `wasm/smokeglass.wasm` is checked in.
 
-On hosts that cannot set response headers (for example GitHub Pages), the app itself refuses to boot when embedded in a frame and shows an "open in its own tab" link instead (clickjacking fallback). For static hosts that support custom HTTP response headers, also add header-level clickjacking protection on `index.html` (browsers ignore `frame-ancestors` inside `<meta http-equiv="Content-Security-Policy">`) and worker-level CSP lockdown on both workers:
+On hosts that cannot set response headers (for example GitHub Pages), the app itself refuses to boot when embedded in a frame and shows an "open in its own tab" link instead (clickjacking fallback). For static hosts that support custom HTTP response headers, also add header-level clickjacking protection on `index.html` (browsers ignore `frame-ancestors` inside `<meta http-equiv="Content-Security-Policy">`) and worker-level CSP lockdown on both workers. On Cloudflare, `web/_headers` already does this:
 
 ```text
 # On index.html (clickjacking defense):

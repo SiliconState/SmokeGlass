@@ -12,7 +12,7 @@
  */
 
 /** @typedef {{ name: string, format?: string, content: string }} TableInput */
-/** @typedef {{ k?: number, strict?: boolean, releaseColumns?: string[] }} AirlockOptions */
+/** @typedef {{ k?: number, strict?: boolean, releaseColumns?: string[], readColumns?: string[] }} AirlockOptions */
 /** @typedef {{ placeholder: string, value: string, kind: string, table: string, column: string }} PrivateLabel */
 
 export class AirlockSession {
@@ -61,13 +61,14 @@ export class AirlockSession {
       k: Number.isFinite(n) ? Math.max(1, n) : 5,
       strict: Boolean(opts.strict),
       releaseColumns: [...new Set(opts.releaseColumns ?? [])].map(String).sort(),
+      readColumns: [...new Set(opts.readColumns ?? [])].map(String).sort(),
     };
   }
 
   /** @param {AirlockOptions} opts */
   static gateKey(opts = {}) {
     const norm = AirlockSession.normalizeOptions(opts);
-    return JSON.stringify([norm.k, norm.strict, norm.releaseColumns]);
+    return JSON.stringify([norm.k, norm.strict, norm.releaseColumns, norm.readColumns]);
   }
 
   /** @param {TableInput[] | undefined} tables defaults to the session tables */
@@ -146,6 +147,7 @@ export class AirlockSession {
     const res = this.withGate(opts, (gate) => this.wasm.maskText(this.tables, texts.map(String), {
       ...AirlockSession.normalizeOptions(opts),
       gateRpc: gate.rpc,
+      contextCells: this.contextCells,
       labels: this.labels,
     }));
     this.labels = res.labels;

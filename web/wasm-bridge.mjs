@@ -290,6 +290,7 @@ export class SmokeglassWasm {
       include_gate_snapshot: Boolean(opts.includeGateSnapshot),
       context_cells: opts.contextCells ?? [],
       release_columns: opts.releaseColumns ?? [],
+      read_columns: opts.readColumns ?? [],
       labels: { labels: opts.labels ?? [] },
     };
     if (opts.gateRpc) return opts.gateRpc.run({ ...request, retain_session_gate: true });
@@ -306,9 +307,11 @@ export class SmokeglassWasm {
     const request = {
       op: "mask_text",
       tables: opts.gateRpc ? [] : tables,
+      context_cells: opts.gateRpc ? [] : (opts.contextCells ?? []),
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
       release_columns: opts.releaseColumns ?? [],
+      read_columns: opts.readColumns ?? [],
       labels: { labels: opts.labels ?? [] },
       texts,
     };
@@ -348,6 +351,8 @@ export class SmokeglassWasm {
       model: opts.model ?? null,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
+      release_columns: opts.releaseColumns ?? [],
+      read_columns: opts.readColumns ?? [],
       seq: opts.seq ?? 1,
       timestamp_utc: opts.timestampUtc ?? new Date().toISOString().replace(/\.\d+Z$/, "Z"),
       purpose: opts.purpose ?? "schema_prompt",
@@ -375,6 +380,8 @@ export class SmokeglassWasm {
       raw_stderr: rawStderr,
       k_anonymity_threshold: opts.k ?? 5,
       strict: Boolean(opts.strict),
+      release_columns: opts.releaseColumns ?? [],
+      read_columns: opts.readColumns ?? [],
     };
     if (opts.gateRpc) return opts.gateRpc.run({ ...request, use_session_gate: true });
     return runWasmRpcSync(

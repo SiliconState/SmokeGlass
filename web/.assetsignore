@@ -1,0 +1,7 @@
+# Files in web/ that the page does not need: tests, build script, notes.
+tests/
+node_modules/
+package.json
+package-lock.json
+build-wasm.sh
+README.md

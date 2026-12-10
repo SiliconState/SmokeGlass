@@ -1,0 +1,9 @@
+// Serves the browser app (web/) as static files from Cloudflare.
+// Deploy from the repository root with: npx wrangler deploy
+{
+  "name": "smokeglass",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./web"
+  }
+}

@@ -63,6 +63,14 @@ This is the **only** single-table description allowed to cross the Airlock to a 
 }
 ```
 
+`real_values` appears only when the user lets the AI read one or more columns (§2.7). It lists real values of those columns on their own, never as rows:
+
+```json
+"real_values": [
+  { "column": "clinic", "values": ["Harborview", "Northgate", "Riverside"], "other_count": 2 }
+]
+```
+
 ### 1.2 Multi-Table Workspace Envelope (`smokeglass-workspace-envelope-v1`)
 
 When two or more tables are loaded (via `--join` in the CLI or multi-file drop in the browser app), `smokeglass` emits a `WorkspaceEnvelope`:
@@ -140,6 +148,18 @@ When two or more tables are loaded (via `--join` in the CLI or multi-file drop i
 6. **Row Count Bucketing:**
    - Exact row counts are emitted as coarse ranges (`"<10"`, `"10..100"`, `"100..1000"`, `"1000..10000"`, `"10000+"`).
 
+7. **Columns the user lets the AI read (`shown.rs`, `LabelPolicy::read_columns`):** the one deliberate exception to "only profiles and made-up rows". It is the user's choice, column by column, in the browser app, and is forgotten when the file is removed or changes.
+   - Only the 500 most common values of the column take part (`MAX_PUBLIC_VALUES`). One that reads like an instruction to the model (`looks_like_prompt_injection`) is left out.
+   - **Settling (`read_and_gate`, which every caller uses):** a value that holds a value that stays protected is left out too, however it is written there: a memo that names a protected customer or spells out a protected amount, or holds a cell around the tables (a title line, context cells). It is checked against a gate that treats all candidate values as public, so a value is never left out because of the words of another value the user lets the AI read.
+   - That gate does not guard the parts of a name or address that are words of a candidate. So a value that holds two or more guarded parts of one protected name or address among other words is left out as well (`Call Hugo J. Brandt back`, `ticket from hugo_brandt`, `write to hugo.brandt today`). A value that is only that name, in any order (`Brandt/Hugo`, or `Alice Vance` next to `alice.vance@…`), says no more than the protected cell, as the same text would not, and stays.
+   - A value left out is not listed, and neither its text nor its words become public. Once the labels are revealed (below), the final gate is built and every value that is left is checked against it once more, also cut short as it would be listed. A value it stops is left out and the gate is built again without it, up to three times; after that nothing of the columns is public.
+   - The envelope lists the values that are left in `real_values`, on their own and never as rows: most common first, at most 40 values, 160 characters per value (a longer one is cut and ends with `…`) and 2,400 characters per column. `other_count` counts the values not listed. Each listed value is checked against the final gate once more. Should the values together spell a protected value that none of them holds (`0x4272`, `0x616e`, … read as one `0x` stream), the envelope goes without them and keeps its sample rows (`CheckedEnvelope::real_values_left_out`). The made-up rows stay made up.
+   - After settling, a label of the column that is one of the values left is shown as written (`reveal_read_labels`), even one that looks like a personal identifier (`release_columns` keeps those behind stand-ins). A label that holds a protected value keeps its stand-in, so it can't make that value public as an approved label would (§3.1).
+   - The Airlock and the masking treat the values that are left as public (§3.1): a cell anywhere that says exactly the same is not indexed, because the same text in a column that stays protected tells the AI nothing it can't already read, and a question that names them goes as typed. Their words, split at every sign and also as names are split (`Mary-Jane`, `O'Brien`), are not guarded as parts of names or addresses, so a protected `alice.vance@…` does not stop the read `Alice Vance`. A protected word found inside a longer word of the 200 most common of them is matched only as a whole word.
+   - Everything else stays guarded: every other value, the read column's values beyond the 500 most common (a question that names one gets a stand-in), and a protected value that only stands inside a read value. The browser tells the user how many values were left out and why, never which.
+   - Checking hundreds of values one by one would cost an inspection each, and an inspection looks at every guarded value of the file. They are checked against the gate narrowed to what matches in all of them at once (`AirlockGate::narrowed_to`, joined by a line that holds `|`), which gives each value the verdict of the full gate.
+   - A column can't be read when, without its values, nothing else in its file is long enough to recognize (`is_unprotected`, §3.1), even with the stricter check: the check could then no longer stop a row pasted by mistake. The browser keeps the column hidden and says so on its card, and turns the stricter check off again if it was turned on only for this.
+
 ---
 
 ## 3. Airlock Egress Gate Rules
@@ -150,6 +170,7 @@ Before any outbound HTTP body (prompt, single/workspace frosted envelope, or rep
    - **Not private (`PublicValues`):** text that every request about these tables contains anyway. Indexing it would block all of them. Besides the values above, that is a cell that
      - repeats a column header or a word of one (a header flagged by `SG-005`/`SG-007` doesn't count). In an `identifier_redacted` column this holds only when all words of the header are ordinary ones such as `price` or `home town` (`HEADER_NOUNS` in `vocab.rs`), so a surname that is also a header stays private,
      - occurs as whole words in an approved label, such as `North` next to `North America`. This includes labels of a column that the user released,
+     - says exactly what a value of a column the user lets the AI read says (§2.7),
      - consists of words from the fixed text of SmokeGlass's own prompts or of generic label words,
      - is part of a format hint of these tables, or the number a hint reads as: a price of `$9,999.99` under the hint `$9,999.99`,
      - is a coarse bound without its sign: `90000` when the envelope shows `-90000.0`. Round structural numbers are not private whatever their sign: `-1000` is as ordinary as `1000`.
@@ -173,7 +194,7 @@ Before any outbound HTTP body (prompt, single/workspace frosted envelope, or rep
    - Standard & URL-safe Base64 across all 3 alignment offsets on whitespace- and line-break-stripped text (`base64_standard`, `base64_url_safe`, tokens `>= 6` bytes),
    - ROT13 obfuscation (`rot13`, tokens `>= 6` chars with `>= 4` ASCII letters).
    - Duplicate `(column, encoding, byte_offset)` matches (keyed by the full, table-qualified column name) are collapsed deterministically.
-   - **Session gates:** A compatible browser Airlock worker retains one built gate in a dedicated WASM instance for the current tables, context cells, and `(k, strict)` options. Inspection and masking use that gate without transferring a snapshot. Replacing the tables or gate options discards the instance; missing or mismatched gates fail closed. The main-thread fallback and older WASM artifacts still use `AirlockGate::to_snapshot` / `AirlockGate::from_snapshot` (versioned, fails closed on version or column-reference mismatch) to reconstruct the index in a fresh instance per call. Both gate representations contain private tokens and stay in the local session; neither is returned to the UI.
+   - **Session gates:** A compatible browser Airlock worker retains one built gate in a dedicated WASM instance for the current tables, context cells, and options (`k`, `strict`, and the columns whose labels are released or that the AI may read, §2.7). Inspection and masking use that gate without transferring a snapshot. The worker answers only requests with the options its gate was built with, column choices included, in any order; any other request is refused. Replacing the tables or gate options discards the instance; missing or mismatched gates fail closed. The main-thread fallback and older WASM artifacts still use `AirlockGate::to_snapshot` / `AirlockGate::from_snapshot` (versioned, fails closed on version or column-reference mismatch) to reconstruct the index in a fresh instance per call. Both gate representations contain private tokens and stay in the local session; neither is returned to the UI.
    - **Performance without false negatives:** every payload view gets a 4-byte-gram presence filter (a one-hash Bloom filter). A needle is searched exactly only if all of its 4-byte grams are present in that view; a filter "absent" answer is a proof of absence, so verdicts are identical to an exhaustive scan. Numeric reformat lookups use a value-sorted index (`O(log n)`). Traceback scrubbing applies the same prefilter before each replacement pass.
 3. **Same-Record Matching (`find_records`, `records.rs`):** Rule 2 treats any private value as a leak. That is right for requests SmokeGlass builds, and too strict for text people write all day: with a customer called `Summit`, "summit the mountain" would be blocked. The Claude Code hook and `check-egress --match record` use this rule instead:
    - A value that identifies someone by itself (an email, a long number, a full name in any order, an account code, a whole note) counts alone. So does anything found in an encoded form.

@@ -19,7 +19,10 @@ it as a substring, not with equality.\n\
 - Columns marked \"private_labels\": true list stand-ins in \"allowed_categories\". Other columns list \
 real category labels.\n\
 - \"format_hint\" shows how numbers or dates are written in the real file (9 means any digit). Remove \
-currency symbols, separators, and percent signs before converting, and parse dates in that order.\n";
+currency symbols, separators, and percent signs before converting, and parse dates in that order.\n\
+- \"real_values\" contains real values of columns the user lets you see, as written in the file, each \
+column with its values in order of count. \"other_count\" is the number of other values, and a value \
+with … is not complete. The rows in \"synthetic_rows\" are not real.\n";
 
 const PYTHON_SINGLE: &str = "\
 You are a blindfolded data analysis assistant. You NEVER receive real private rows, only a \
@@ -88,7 +91,7 @@ const ENVELOPE_WORDS: &str = "\
 smokeglass-envelope-v1 smokeglass-workspace-envelope-v1 schema tables table_name row_count_bucket \
 k_anonymity_threshold extraction_confidence low_pdf_layout columns name header_warning inferred_type \
 null_pct distinct_ratio_pct allowed_categories private_labels format_hint coarse_min coarse_max \
-approx_max_len synthetic_rows join_hints left_table left_column right_table right_column reason \
+approx_max_len synthetic_rows real_values other_count column values join_hints left_table left_column right_table right_column reason \
 matching_column_name primary_to_foreign_key foreign_to_primary_key integer float boolean date \
 categorical free_text identifier_redacted true false null synthetic_text_1 category_1 synth_id_a \
 redacted_header_0 redacted_table_0 100..1000 1000..10000 10000+ yyyy-mm-dd mm/dd/yyyy dd mon yyyy \

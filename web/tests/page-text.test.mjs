@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { glassKind, shownColumn, shownName, splitStandIns, suggestQuestions } from "../page-text.mjs";
+import { glassKind, listNames, readNotes, shownColumn, shownName, splitStandIns, suggestQuestions } from "../page-text.mjs";
 
 test("The glass says in a few words what the AI is told about a column", () => {
   assert.equal(glassKind({ inferred_type: "identifier_redacted" }), "hidden");
@@ -80,4 +80,30 @@ test("Stand-ins are told apart from words that only look like them", () => {
   assert.deepEqual(splitStandIns("Is SG_FAKE_9 a code?", ["SG_NAME_1"]), [{ text: "Is SG_FAKE_9 a code?", standIn: false }]);
   assert.deepEqual(splitStandIns("SG_NAME_1", ["SG_NAME_1"]), [{ text: "SG_NAME_1", standIn: true }]);
   assert.deepEqual(splitStandIns("", ["SG_NAME_1"]), []);
+});
+
+test("A read column says in plain words why some of its values stay hidden", () => {
+  const report = (extra) => ({ shown: 3, guarded_elsewhere: 0, guarded_by: [], instructions: 0, ...extra });
+  const nameOf = (c) => (c === "orders.csv.memo" ? null : { "orders.csv.referrer": "Referrer", "orders.csv.amount": "Amount" }[c] ?? c);
+
+  assert.deepEqual(readNotes(report({}), { other_count: 0 }, nameOf), []);
+  assert.deepEqual(readNotes(report({ guarded_elsewhere: 1, guarded_by: ["orders.csv.referrer"] }), { other_count: 1 }, nameOf), [
+    "1 value stays hidden because it holds a value from Referrer, which stays protected.",
+  ]);
+  assert.deepEqual(
+    readNotes(report({ guarded_elsewhere: 3, guarded_by: ["orders.csv.amount", "orders.csv.referrer", "orders.csv.memo"] }), { other_count: 3 }, nameOf),
+    ["3 values stay hidden because they hold a value from Amount and Referrer or another value of this column, which stay protected."],
+  );
+  assert.deepEqual(readNotes(report({ guarded_elsewhere: 2, guarded_by: ["orders.csv.memo"] }), { other_count: 2 }, nameOf), [
+    "2 values stay hidden because they hold another value of this column, which stays protected.",
+  ]);
+  assert.deepEqual(readNotes(report({ instructions: 1 }), { other_count: 1 }, nameOf), [
+    "1 value reads like an instruction to the AI, so it stays hidden.",
+  ]);
+  // Values past the limits are counted apart from those left out for a reason.
+  assert.deepEqual(readNotes(report({ shown: 40, guarded_elsewhere: 1, guarded_by: ["orders.csv.referrer"] }), { other_count: 61 }, nameOf), [
+    "1 value stays hidden because it holds a value from Referrer, which stays protected.",
+    "It gets 40 of the most common. 60 others are left out to keep the request short.",
+  ]);
+  assert.equal(listNames(["a", "b", "c"]), "a, b and c");
 });
