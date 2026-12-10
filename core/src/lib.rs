@@ -12,6 +12,7 @@ pub mod prompts;
 pub mod records;
 pub mod repair;
 pub mod report;
+pub mod shown;
 pub mod spindle;
 pub mod synth;
 pub mod vocab;
@@ -25,6 +26,7 @@ pub use context::{private_context_value, private_title_text};
 pub use envelope::CheckedEnvelope;
 pub use labels::{
     LabelBook, LabelKind, LabelPolicy, PrivateLabel, find_placeholders, profile_workspace,
+    reveal_read_labels,
 };
 pub use profile::{
     ColumnProfile, ColumnType, ENVELOPE_SCHEMA, FrostedEnvelope, JoinHint, ProfileConfig,
@@ -36,6 +38,10 @@ pub use profile::{
 pub use records::{find_records, inspect_records};
 pub use repair::{RunEnd, describe_failure};
 pub use report::{PrivacyReceipt, ReportConfig, render_html_report};
+pub use shown::{
+    CONTEXT_LABEL, ReadColumn, ReadReport, ShownColumn, collect_read_columns, read_and_gate,
+    show_read_columns,
+};
 pub use spindle::{
     SPINDLE_BUNDLE_SCHEMA, SpindleBundleInput, SpindleError, SpindleFileInventory, SpindleManifest,
     SpindleOutputArtifact, SpindleTableSummary, build_spindle_bundle,

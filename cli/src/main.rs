@@ -143,6 +143,7 @@ impl DataArgs {
             },
             labels: LabelPolicy {
                 release_columns: self.release_labels.clone(),
+                ..LabelPolicy::default()
             },
         }
     }

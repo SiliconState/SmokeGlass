@@ -16,7 +16,14 @@ use crate::profile::{
     looks_like_numeric_secret,
 };
 use crate::prompts::is_always_sent;
+use crate::shown::ReadColumn;
 use crate::vocab::{header_words, is_ordinary_header, is_public_label, label_words_text};
+
+/// Joins the pieces of text that `AirlockGate::narrowed_to` narrows a gate to. A line of its own
+/// that holds no letter or digit: a match inside a piece keeps its word boundaries in the joined
+/// text, and digit runs stop at it. Some decoded views (a `0x` stream) can read across it; a match
+/// across pieces only keeps a value in the narrowed gate that no piece needs, which is harmless.
+pub(crate) const PIECE_SEPARATOR: &str = "\n|\n";
 
 /// Schema discriminator for append-only egress audit logs (`SPEC.md` §4).
 pub const EGRESS_LOG_SCHEMA: &str = "smokeglass-egress-log-v1";
@@ -473,6 +480,10 @@ const SUBTOKEN_STOPWORDS: &[&str] = &[
     "west",
 ];
 
+/// Values per read column that count as text the envelope contains, so a protected word inside a
+/// longer word of them is matched only as a whole word (`PublicValues::is_inside_sent_word`).
+const READ_TEXT_VALUES: usize = 200;
+
 /// Values that are not private, for the tables of one gate: approved labels and bounds, generic
 /// words, header words, and anything SmokeGlass prompts always contain. Indexing these would block
 /// every request without protecting anyone.
@@ -516,6 +527,16 @@ impl FilteredText {
 
 impl PublicValues {
     pub(crate) fn from_tables(tables: &[(&RawTable, &TableProfile)]) -> Self {
+        Self::from_tables_with_read(tables, &[])
+    }
+
+    /// Like `from_tables`, where the values of the columns the user lets the AI read (`shown.rs`)
+    /// are ordinary text wherever they stand, like approved labels: the same text in a column that
+    /// stays protected tells the AI nothing it cannot already read.
+    pub(crate) fn from_tables_with_read(
+        tables: &[(&RawTable, &TableProfile)],
+        read: &[ReadColumn],
+    ) -> Self {
         // Union approved categories and coarse numeric bounds across all tables so a frosted
         // envelope never false-positives on its own approved metadata.
         let mut allowed_tokens = FxHashSet::default();
@@ -587,9 +608,28 @@ impl PublicValues {
                 }
             }
         }
+        // A cell that says exactly what a read value says is public, and no word of a read value is
+        // guarded as part of a name or address. A cell that only stands inside a read value stays
+        // private: `settle_read_columns` has left out the read values that hold one.
+        let mut read_text = String::new();
+        for column in read {
+            for (rank, value) in column.public_values().iter().enumerate() {
+                // Split also as names are split into guarded parts: `Mary-Jane`, `O'Brien`.
+                schema_words.extend(words_for_parts(value));
+                if let Some((_, domain)) = value.split_once('@') {
+                    schema_words.insert(fold_unicode_canonical(domain.trim()));
+                }
+                allowed_tokens.insert(value.to_ascii_lowercase());
+                if rank < READ_TEXT_VALUES {
+                    read_text.push_str(&value.to_lowercase());
+                    read_text.push('\n');
+                }
+            }
+        }
         schema_words.extend(public_headers.iter().cloned());
         schema_words.extend(SUBTOKEN_STOPWORDS.iter().map(|w| (*w).to_owned()));
         names.push_str(&labels);
+        names.push_str(&read_text);
         Self {
             allowed_tokens,
             schema_words,
@@ -837,7 +877,23 @@ impl AirlockGate {
     /// loaded local table simultaneously (used for multi-table joins and workspaces).
     #[must_use]
     pub fn from_tables(tables: &[(&RawTable, &TableProfile)], config: &AirlockConfig) -> Self {
-        Self::index(tables, PublicValues::from_tables(tables), true, config)
+        Self::from_tables_with_read(tables, config, &[])
+    }
+
+    /// Like `from_tables`, without guarding the values of the columns the user lets the AI read
+    /// (`shown.rs`), wherever that text stands.
+    #[must_use]
+    pub fn from_tables_with_read(
+        tables: &[(&RawTable, &TableProfile)],
+        config: &AirlockConfig,
+        read: &[ReadColumn],
+    ) -> Self {
+        Self::index(
+            tables,
+            PublicValues::from_tables_with_read(tables, read),
+            true,
+            config,
+        )
     }
 
     /// `split_names` also guards each word of cells that look like personal names.
@@ -1174,11 +1230,24 @@ impl AirlockGate {
     /// the ones this gate was built from: a letterhead that repeats a column name is not private.
     #[must_use]
     pub fn with_context_cells(
+        self,
+        label: &str,
+        cells: &[String],
+        tables: &[(&RawTable, &TableProfile)],
+        config: &AirlockConfig,
+    ) -> Self {
+        self.with_context_cells_and_read(label, cells, tables, config, &[])
+    }
+
+    /// Like `with_context_cells`, for a gate built with `from_tables_with_read`.
+    #[must_use]
+    pub fn with_context_cells_and_read(
         mut self,
         label: &str,
         cells: &[String],
         tables: &[(&RawTable, &TableProfile)],
         config: &AirlockConfig,
+        read: &[ReadColumn],
     ) -> Self {
         let rows: Vec<Vec<String>> = cells
             .iter()
@@ -1212,7 +1281,7 @@ impl AirlockGate {
                 approx_max_len: None,
             }],
         };
-        let public = PublicValues::from_tables(tables);
+        let public = PublicValues::from_tables_with_read(tables, read);
         let ctx = Self::index(&[(&raw, &profile)], public, false, config);
 
         let existing: BTreeSet<String> = self.tokens.iter().map(|t| t.lower.clone()).collect();
@@ -1632,6 +1701,80 @@ impl AirlockGate {
             EgressVerdict::Allow
         } else {
             EgressVerdict::Block(matches)
+        }
+    }
+
+    /// This gate with only what can match somewhere in `text`, which joins pieces with
+    /// `PIECE_SEPARATOR`. For each piece, the narrowed gate gives the same verdict as this one:
+    /// the separator keeps the pieces apart in every view, so whatever matches inside a piece also
+    /// matches inside `text`. An inspection looks at every guarded value once, so it costs about as
+    /// much for one short piece as for hundreds; narrowing first lets hundreds of pieces be checked
+    /// for the price of one (`shown.rs`). Never use the narrowed gate for anything but those pieces.
+    #[must_use]
+    pub(crate) fn narrowed_to(&self, text: &str) -> Self {
+        let views = PayloadViews::new(text, self.reads_decimal_comma);
+        let mut scratch = NeedleScratch::default();
+        let tokens = self
+            .tokens
+            .iter()
+            .filter(|tok| check_token(tok, &views, &mut scratch).is_some())
+            .cloned()
+            .collect();
+        let digit_skeletons = self
+            .digit_skeletons
+            .iter()
+            .filter(|skel| {
+                views.f_digit_runs.may_contain(&skel.digits)
+                    && views
+                        .digit_runs
+                        .iter()
+                        .any(|(run, _)| run.contains(&skel.digits))
+            })
+            .cloned()
+            .collect();
+        let date_reformats = self
+            .date_reformats
+            .iter()
+            .filter(|dt| {
+                let year = format!("{:04}", dt.date.0);
+                gated_find(&views.lower, &views.f_lower, &year).is_some()
+                    && build_date_reformats(dt.date, !dt.is_iso_cell)
+                        .iter()
+                        .any(|rf| gated_find_bounded(&views.lower, &views.f_lower, rf).is_some())
+            })
+            .cloned()
+            .collect();
+        let sub_tokens = self
+            .sub_tokens
+            .iter()
+            .filter(|st| {
+                gated_find_bounded(&views.folded, &views.f_folded, &st.folded).is_some()
+                    || gated_find_bounded(&views.despaced_folded, &views.f_despaced, &st.folded)
+                        .is_some()
+                    || views
+                        .decoded_unicode_folded
+                        .as_ref()
+                        .is_some_and(|(dec, f_dec)| {
+                            gated_find_bounded(dec, f_dec, &st.folded).is_some()
+                        })
+            })
+            .cloned()
+            .collect();
+        // Field by field: the whole gate is not copied only to throw most of it away. The numbers
+        // stay whole, as they match by value, not by text.
+        Self {
+            tokens,
+            numeric_tokens: self.numeric_tokens.clone(),
+            reads_decimal_comma: self.reads_decimal_comma,
+            numeric_trunc_index: self.numeric_trunc_index.clone(),
+            allowed_numeric_values: self.allowed_numeric_values.clone(),
+            digit_skeletons,
+            date_reformats,
+            sub_tokens,
+            total_non_empty_cells: self.total_non_empty_cells,
+            private_rows: self.private_rows,
+            guarded_rows: self.guarded_rows,
+            unguarded_columns: Vec::new(),
         }
     }
 
@@ -2745,6 +2888,183 @@ fn split_identifier_parts(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words of a value as the parts of names and addresses are split: `hugo_brandt` and `Hugo-Brandt`
+/// into `hugo` and `brandt`, and `Mary-Jane` and `O'Brien` whole as well. Folded.
+fn words_for_parts(value: &str) -> FxHashSet<String> {
+    let mut words: FxHashSet<String> = split_identifier_parts(value)
+        .iter()
+        .map(|w| fold_unicode_canonical(w))
+        .collect();
+    for word in split_name(value) {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if !word.is_empty() {
+            words.insert(fold_unicode_canonical(word));
+        }
+    }
+    words
+}
+
+/// The protected names and email addresses of some tables, by the parts the gate guards one by one,
+/// for `settle_read_columns`. Those parts are not guarded where they are words of a value the user
+/// lets the AI read, so a value that writes a protected name or address in some other way, among
+/// other words (`Call Hugo J. Brandt back`, `ticket from hugo_brandt`, `write to hugo.brandt today`),
+/// would make it public. Such a value is left out instead.
+pub(crate) struct ProtectedNames {
+    /// A guarded part -> the cells that have it, by index into `cells`.
+    by_part: FxHashMap<String, Vec<usize>>,
+    /// Every word of the cell, folded, and the column it is in.
+    cells: Vec<(FxHashSet<String>, Arc<str>)>,
+}
+
+impl ProtectedNames {
+    /// The cells of `tables` and `context` (labelled `context_label`) whose parts are guarded and that
+    /// have two or more parts among the words of `read`'s values.
+    pub(crate) fn new(
+        tables: &[(&RawTable, &TableProfile)],
+        context_label: &str,
+        context: &[String],
+        read: &[ReadColumn],
+    ) -> Self {
+        let mut out = Self {
+            by_part: FxHashMap::default(),
+            cells: Vec::new(),
+        };
+        let wanted: FxHashSet<String> = read
+            .iter()
+            .flat_map(|column| column.public_values().iter())
+            .flat_map(|value| words_for_parts(value))
+            .collect();
+        if wanted.is_empty() {
+            return out;
+        }
+        // Parts as the gate would guard them without the read columns, and cells public with them:
+        // a cell that says exactly what a read value says is public.
+        let guarded = PublicValues::from_tables_with_read(tables, &[]);
+        let public = PublicValues::from_tables_with_read(tables, read);
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        let multi = tables.len() > 1;
+        for &(raw, profile) in tables {
+            let name_columns = holds_person_names(raw, profile);
+            for row in &raw.rows {
+                for (col_idx, cell) in row.iter().enumerate() {
+                    let trimmed = cell.trim();
+                    let col_type = profile
+                        .columns
+                        .get(col_idx)
+                        .map_or(ColumnType::FreeText, |c| c.inferred_type);
+                    // Where the gate guards parts one by one: names and addresses.
+                    let is_name = name_columns.contains(&col_idx)
+                        || (col_type == ColumnType::IdentifierRedacted
+                            && full_name_words(trimmed).is_some());
+                    if trimmed.is_empty() || !(is_name || trimmed.contains('@')) {
+                        continue;
+                    }
+                    let header = raw.headers.get(col_idx).map_or("", String::as_str);
+                    let column: Arc<str> = if multi {
+                        Arc::from(format!("{}.{header}", profile.table_name))
+                    } else {
+                        Arc::from(header)
+                    };
+                    out.add(
+                        trimmed,
+                        col_type,
+                        header,
+                        column,
+                        (&guarded, &public),
+                        &wanted,
+                        &mut seen,
+                    );
+                }
+            }
+        }
+        let column: Arc<str> = Arc::from(context_label);
+        for cell in context {
+            let trimmed = cell.trim();
+            // Context cells are free text: only their addresses are guarded in parts.
+            if trimmed.contains('@') {
+                let publics = (&guarded, &public);
+                out.add(
+                    trimmed,
+                    ColumnType::FreeText,
+                    context_label,
+                    column.clone(),
+                    publics,
+                    &wanted,
+                    &mut seen,
+                );
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        trimmed: &str,
+        col_type: ColumnType,
+        header: &str,
+        column: Arc<str>,
+        (guarded, public): (&PublicValues, &PublicValues),
+        wanted: &FxHashSet<String>,
+        seen: &mut FxHashSet<String>,
+    ) {
+        let lower = trimmed.to_ascii_lowercase();
+        if public.contains(trimmed, &lower, col_type, header) || !seen.insert(lower) {
+            return;
+        }
+        let mut parts: Vec<String> = email_and_name_parts(trimmed, guarded)
+            .into_iter()
+            .map(|(folded, _)| folded)
+            .filter(|part| wanted.contains(part))
+            .collect();
+        parts.sort_unstable();
+        parts.dedup();
+        if parts.len() < 2 {
+            return;
+        }
+        let at = self.cells.len();
+        for part in parts {
+            self.by_part.entry(part).or_default().push(at);
+        }
+        let words = split_identifier_parts(trimmed)
+            .iter()
+            .map(|w| fold_unicode_canonical(w))
+            .collect();
+        self.cells.push((words, column));
+    }
+
+    /// The column of a protected name or address that `value` writes among other words: it holds two
+    /// or more of its guarded parts, and a word with a letter, of two or more characters, that is not
+    /// one of the cell's. A value that is only the name, in any order or spelling (`Brandt/Hugo`, or
+    /// `Alice Vance` next to `alice.vance@…`), is the same as the cell and says nothing more. Numbers
+    /// do not count (`Mira Brandt 12` next to `mira.brandt.412@…`): they are guarded as numbers.
+    pub(crate) fn holder(&self, value: &str) -> Option<&str> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let mut hits: BTreeMap<usize, usize> = BTreeMap::new();
+        for word in words_for_parts(value) {
+            for &at in self.by_part.get(&word).into_iter().flatten() {
+                *hits.entry(at).or_default() += 1;
+            }
+        }
+        let words: Vec<String> = split_identifier_parts(value)
+            .iter()
+            .map(|w| fold_unicode_canonical(w))
+            .filter(|w| w.chars().count() >= 2 && w.chars().any(char::is_alphabetic))
+            .collect();
+        hits.into_iter()
+            .filter(|&(_, n)| n >= 2)
+            .find_map(|(at, _)| {
+                let (cell_words, column) = self.cells.get(at)?;
+                words
+                    .iter()
+                    .any(|w| !cell_words.contains(w))
+                    .then_some(&**column)
+            })
+    }
+}
+
 /// Private pieces of a name or email cell (`Alice Henderson` -> `alice`, `henderson`), each as
 /// `(folded form, original spelling)`, without schema and SQL words.
 pub(crate) fn email_and_name_parts(cell: &str, public: &PublicValues) -> Vec<(String, String)> {
@@ -3263,6 +3583,61 @@ Carol Zhang,Cardiology,555-44-3322,870.25
 David Okafor,Cardiology,111-22-3333,9410.00
 Elena Petrov,Cardiology,444-55-6666,315.75
 ";
+
+    /// `narrowed_to` must give each piece the verdict of the full gate, for every way a value can
+    /// be found: as written, reformatted, encoded, spaced out, as a name part or a date.
+    #[test]
+    fn a_narrowed_gate_gives_each_piece_the_verdict_of_the_full_gate() -> Result<(), String> {
+        let csv = "patient_name,email,ssn,balance,born,city\n\
+                   Alice Henderson,alice.henderson@clinic-west.example,123-45-6789,4820.50,1980-02-01,Zürich\n\
+                   Bob Morales,b.morales@clinic-west.example,987-65-4321,1290.00,1975-11-23,Malmö\n\
+                   Carol Zhang,carol.zhang@clinic-west.example,555-44-3322,870.25,1990-07-04,Łódź\n\
+                   David Okafor,d.okafor@clinic-west.example,111-22-3333,9410.00,1966-03-15,Oslo\n\
+                   Elena Petrov,elena.petrov@clinic-west.example,444-55-6666,315.75,2001-12-30,Lyon\n";
+        let raw = parse_csv(csv).map_err(|e| e.to_string())?;
+        let profile = profile_table("patients.csv", &raw, &ProfileConfig::default());
+        let gate = AirlockGate::from_table(&raw, &profile, &AirlockConfig::default());
+        let pieces = [
+            "Alice Henderson".to_owned(),
+            "ALICE HENDERSON paid".to_owned(),
+            "Henderson".to_owned(),
+            "a l i c e".to_owned(),
+            "A l i c e H e n d e r s o n".to_owned(),
+            "Zurich".to_owned(),
+            "Lodz".to_owned(),
+            "\\u0041lice Henderson".to_owned(),
+            hex_encode(b"Bob Morales", false),
+            hex_encode(b"Bob Morales", true),
+            "0x42 0x6f 0x62 0x20 0x4d 0x6f 0x72".to_owned(),
+            encode_base64(b"Carol Zhang", false),
+            encode_base64(b"Carol Zhang", true),
+            "%43%61%72%6F%6C%20%5A%68%61%6E%67".to_owned(),
+            "Ebo Zbenyrf".to_owned(),
+            "123456789".to_owned(),
+            "ssn 987 65 4321".to_owned(),
+            "4,820.50".to_owned(),
+            "4820.5".to_owned(),
+            "02/01/1980".to_owned(),
+            "19751123".to_owned(),
+            "clinic-west.example".to_owned(),
+            "okafor".to_owned(),
+            "Kitchen supplies".to_owned(),
+            "Paid in full".to_owned(),
+            "1290".to_owned(),
+            "Oslo".to_owned(),
+            "nothing private here".to_owned(),
+        ];
+        let narrowed = gate.narrowed_to(&pieces.join(PIECE_SEPARATOR));
+        assert!(narrowed.tokens.len() < gate.tokens.len());
+        let mut blocked = 0;
+        for piece in &pieces {
+            let full = gate.inspect_outbound(piece);
+            blocked += usize::from(full != EgressVerdict::Allow);
+            assert_eq!(narrowed.inspect_outbound(piece), full, "{piece}");
+        }
+        assert!(blocked >= 20, "only {blocked} pieces were blocked");
+        Ok(())
+    }
 
     #[test]
     fn frosted_envelope_and_synthetic_rows_pass_airlock_positive_control() -> Result<(), String> {

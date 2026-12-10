@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::formats::{cell_number, detect_date_format, detect_number_format, writes_decimal_comma};
+use crate::shown::ShownColumn;
 use crate::synth::{SyntheticRow, SyntheticTable, SyntheticValue};
 use crate::vocab::{header_words, is_public_label};
 
@@ -200,7 +201,9 @@ impl TableProfile {
 }
 
 /// Complete `smokeglass-envelope-v1` document (`docs/SPEC.md` §1), constructed ONLY from a
-/// frosted `TableProfile` and a `SyntheticTable` (never from `RawTable`).
+/// frosted `TableProfile` and a `SyntheticTable` (never from `RawTable`). The one exception is
+/// `real_values`, which holds values of the columns the user lets the AI read (§2.7), listed on
+/// their own and checked against the Airlock (`shown.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrostedEnvelope {
     pub schema: String,
@@ -211,6 +214,8 @@ pub struct FrostedEnvelope {
     pub extraction_confidence: Option<String>,
     pub columns: Vec<ColumnProfile>,
     pub synthetic_rows: Vec<SyntheticRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub real_values: Vec<ShownColumn>,
 }
 
 impl FrostedEnvelope {
@@ -225,6 +230,7 @@ impl FrostedEnvelope {
             extraction_confidence: profile.extraction_confidence.clone(),
             columns: profile.columns.clone(),
             synthetic_rows: synthetic.rows.clone(),
+            real_values: Vec::new(),
         }
     }
 

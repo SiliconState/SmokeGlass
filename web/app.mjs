@@ -21,7 +21,16 @@ import {
   extractProviderText,
 } from "./providers.mjs";
 import { deriveSqlTableName, extractSqlCode, rowsToCsv } from "./sql-engine.mjs";
-import { glassKind, shownName, splitStandIns, suggestQuestions } from "./page-text.mjs";
+import {
+  columnNow,
+  commonValues,
+  glassKind,
+  listNames,
+  readNotes,
+  shownName,
+  splitStandIns,
+  suggestQuestions,
+} from "./page-text.mjs";
 import { shownColumn as shownColumnOf } from "./page-text.mjs";
 
 const SYNTHETIC_DEMO_TABLES = [
@@ -135,8 +144,14 @@ const state = {
   maskedQuestion: "",
   /** Local only: what every stand-in stands for. */
   labels: [],
-  /** Columns (`table.column`) whose real category labels the user chose to show. */
-  releaseColumns: new Set(),
+  /** Columns (`table.column`) the user lets the AI read (SPEC §2.7), while their file stays as it is. */
+  readColumns: new Set(),
+  /** Columns just chosen, until a check has run with them: `{ keys, wasUnprotected, strict }`. */
+  readTried: null,
+  /** Columns kept behind the glass because nothing else in their file could be recognized without them. */
+  readRefused: new Set(),
+  /** The column whose card is open on the sheet: `{ idx, c }`, or null. */
+  readCard: null,
   challengeCandidates: [],
   challengeEpoch: 0,
   /** Original header/filename text renamed by local sanitization: still guarded, never sent. */
@@ -190,6 +205,8 @@ function initDomRefs() {
     "challenge-own", "challenge-own-verdict", "challenge-summary",
     "probe-worker-btn", "worker-probe-msg",
     "ledger-backdrop", "ledger-drawer", "ledger-close-btn", "download-egress-btn", "egress-log-list",
+    "read-card", "read-card-name", "read-card-alias", "read-card-close", "read-card-now", "read-card-values",
+    "read-card-notes", "read-card-toggle", "read-card-more",
   ];
   for (const id of ids) {
     el[id] = $(id);
@@ -458,13 +475,19 @@ function getProfileOptions({ syncInputs = false } = {}) {
 /** The settings that decide what is private. Every Airlock call must use the same ones. */
 function getAirlockOptions() {
   const { k, strict } = getProfileOptions();
-  return { k, strict, releaseColumns: [...state.releaseColumns] };
+  return { k, strict, readColumns: [...state.readColumns] };
 }
 
-/** Showing real labels was agreed to for the file as it was, not for another one of the same name. */
-function forgetReleases(tableName) {
-  for (const key of state.releaseColumns) {
-    if (key.startsWith(`${tableName}.`)) state.releaseColumns.delete(key);
+/** Letting the AI read a column was agreed to for the file as it was, not for another one of the same name. */
+function forgetReads(tableName) {
+  for (const key of state.readColumns) {
+    if (key.startsWith(`${tableName}.`)) state.readColumns.delete(key);
+  }
+  for (const key of state.readRefused) {
+    if (key.startsWith(`${tableName}.`)) state.readRefused.delete(key);
+  }
+  for (const key of state.readTried?.keys ?? []) {
+    if (key.startsWith(`${tableName}.`)) state.readTried.keys.delete(key);
   }
 }
 
@@ -574,6 +597,8 @@ function beginTurn(how, asked = currentAsk()) {
   state.turn.how = how;
   state.turn.wire = asked.wire;
   state.turn.purpose = "schema_prompt";
+  // The note under it says what the AI read then, also after the choice changes.
+  state.turn.read = readColumnNames();
   renderTurn();
   return state.turn;
 }
@@ -594,15 +619,26 @@ function askedQuestion() {
 /** What is true of every text that passed the check. Column names and ordinary labels are in it. */
 const HOLDS_NOTHING_PRIVATE = "It holds none of your rows and none of the protected values.";
 
+/**
+ * The same, when the user lets the AI read some columns: their values are no longer protected.
+ * @param {string[]} read the columns the AI read when the question was asked
+ */
+function holdsNote(read) {
+  return read.length === 0
+    ? HOLDS_NOTHING_PRIVATE
+    : `${HOLDS_NOTHING_PRIVATE} You let it read ${listNames(read)}.`;
+}
+
+/** Under the question, what became of it. `read` is what the AI read when it was asked. */
 const TURN_NOTES = {
-  copied: `Copied for your AI chat. ${HOLDS_NOTHING_PRIVATE}`,
-  manual: `Your browser did not allow copying, so the text is below to copy by hand. ${HOLDS_NOTHING_PRIVATE}`,
-  sending: "Checking and sending…",
-  sent: `Sent. ${HOLDS_NOTHING_PRIVATE}`,
-  unanswered: "Sent, but no usable answer came back.",
-  unsent: "Not sent.",
-  example: HOLDS_NOTHING_PRIVATE,
-  own: "",
+  copied: (read) => `Copied for your AI chat. ${holdsNote(read)}`,
+  manual: (read) => `Your browser did not allow copying, so the text is below to copy by hand. ${holdsNote(read)}`,
+  sending: () => "Checking and sending…",
+  sent: (read) => `Sent. ${holdsNote(read)}`,
+  unanswered: () => "Sent, but no usable answer came back.",
+  unsent: () => "Not sent.",
+  example: (read) => holdsNote(read),
+  own: () => "",
 };
 
 function renderTurn() {
@@ -623,7 +659,7 @@ function renderTurn() {
   // A query the user wrote crossed nothing.
   el["turn-sent"].classList.toggle("hidden", turn.how === "own");
   renderMasked(el["turn-sent-text"], turn.masked || turn.question);
-  el["turn-sent-meta"].textContent = TURN_NOTES[turn.how] ?? "";
+  el["turn-sent-meta"].textContent = TURN_NOTES[turn.how]?.(turn.read ?? []) ?? "";
   const waiting = state.way === "chat" && turn.awaitingReply;
   el["pane-chat"].classList.toggle("hidden", !waiting);
   el["manual-copy-box"].classList.toggle("hidden", turn.how !== "manual");
@@ -982,11 +1018,56 @@ async function namesThatRepeatValues() {
   return found;
 }
 
+const SHORT_VALUES_NOTE = "Many values in this file are very short, so 3-character values are now protected as well.";
+
+/**
+ * A column the AI reads can't be the only thing in its file that the check recognizes: without it,
+ * a row pasted by mistake would go unnoticed, and the page would have to stop sending altogether.
+ * The choice is undone, the card says why, and a stricter check turned on for it is turned off again.
+ * Returns true when the tables are being read again.
+ */
+function refuseRead(prof) {
+  const tried = state.readTried;
+  // A choice undone since, or of a column these tables no longer have, waits for nothing.
+  const columns = new Set((prof.profiles ?? []).flatMap((t) => t.columns.map((c) => `${t.table_name}.${c.name}`)));
+  for (const key of tried?.keys ?? []) {
+    if (!state.readColumns.has(key) || !columns.has(key)) tried.keys.delete(key);
+  }
+  if (!tried || tried.keys.size === 0) {
+    state.readTried = null;
+    return false;
+  }
+  // A check that was asked for before the latest choice says nothing about it: wait for the next.
+  const checkedWith = new Set((prof.read_columns ?? []).map((r) => `${r.table}.${r.column}`));
+  if (![...tried.keys].every((key) => checkedWith.has(key))) return false;
+  if (!prof.unprotected || tried.wasUnprotected) {
+    state.readTried = null;
+    return false;
+  }
+  // The stricter check may still recognize enough: the next step turns it on and checks again.
+  const strictCanHelp = !el["opt-strict"].checked && !state.keepStrictOff && state.autoFixes < 4;
+  if (strictCanHelp) return false;
+  for (const key of tried.keys) {
+    state.readColumns.delete(key);
+    state.readRefused.add(key);
+  }
+  state.readTried = null;
+  if (!tried.strict && el["opt-strict"].checked) {
+    el["opt-strict"].checked = false;
+    state.autoNotes = state.autoNotes.filter((n) => n !== SHORT_VALUES_NOTE);
+    getProfileOptions({ syncInputs: true });
+  }
+  renderReadCard();
+  refreshProfileAndInspector();
+  return true;
+}
+
 /**
  * Fix what can be fixed without asking, instead of showing a warning. Returns true when the tables
  * are being read again and the current reading is out of date.
  */
 async function autoFix(prof, epoch) {
+  if (refuseRead(prof)) return true;
   if (state.autoFixes >= 4) return false;
   let extra = { headers: new Set(), files: new Set() };
   const namesLookPrivate = (prof.flagged_headers || []).length > 0;
@@ -1001,8 +1082,7 @@ async function autoFix(prof, epoch) {
   if (prof.unprotected && !el["opt-strict"].checked && !state.keepStrictOff) {
     state.autoFixes += 1;
     el["opt-strict"].checked = true;
-    const note = "Many values in this file are very short, so 3-character values are now protected as well.";
-    if (!state.autoNotes.includes(note)) state.autoNotes.push(note);
+    if (!state.autoNotes.includes(SHORT_VALUES_NOTE)) state.autoNotes.push(SHORT_VALUES_NOTE);
     refreshProfileAndInspector();
     return true;
   }
@@ -1037,7 +1117,9 @@ async function refreshProfileAndInspector() {
     state.selectedVaultIndex = 0;
     state.wireCustomized = false;
     state.labels = [];
-    state.releaseColumns.clear();
+    state.readColumns.clear();
+    state.readRefused.clear();
+    state.readTried = null;
     state.prompt = null;
     state.maskedQuestion = "";
     closeChallenge();
@@ -1332,7 +1414,7 @@ function renderVaultTables({ focusSelected = false } = {}) {
       // The tabs are drawn again only when the new description is in, so the place is looked up.
       const at = state.rawTables.indexOf(raw);
       if (at < 0) return;
-      forgetReleases(t.name);
+      forgetReads(t.name);
       state.autoNotes = [];
       state.renamedForAi = { columns: [], files: [] };
       state.autoFixes = 0;
@@ -1392,14 +1474,20 @@ function renderVaultPreview() {
   tbl.headers.forEach((header, c) => {
     const th = document.createElement("th");
     th.dataset.col = String(c);
+    const read = columns[c] ? isRead(idx, columns[c].name) : false;
+    th.classList.toggle("is-read", read);
     const name = document.createElement("span");
     name.className = "col-name";
     // The user's own header, also when the AI gets `col_3` in its place.
     name.textContent = raw?.originalHeaders?.[c] ?? header;
     const kind = document.createElement("span");
     kind.className = "col-kind";
-    kind.textContent = OWN_KINDS[columns[c]?.inferred_type] ?? "";
+    kind.textContent = read ? "the AI reads it" : OWN_KINDS[columns[c]?.inferred_type] ?? "";
     th.append(name, kind);
+    if (columns[c]) {
+      th.title = "What the AI gets of this column";
+      th.addEventListener("click", () => openReadCard(idx, c));
+    }
     headRow.appendChild(th);
   });
   thead.appendChild(headRow);
@@ -1450,28 +1538,31 @@ function renderGlass() {
   const madeUp = Array.isArray(envelopes[idx]?.synthetic_rows) ? envelopes[idx].synthetic_rows : [];
 
   columns.forEach((col, c) => {
-    // Each name on the glass opens the full account of what the AI is told. Many of them are out
-    // of sight on the clear side, so the Tab key goes to "See exactly what it gets" in their place.
+    // Each name on the glass opens the card of its column. Many of them are out of sight on the
+    // clear side, so the Tab key goes to "See exactly what it gets" in their place, where every
+    // column has the same choice.
+    const read = isRead(idx, col.name);
     const tag = document.createElement("button");
     tag.type = "button";
     tag.tabIndex = -1;
-    tag.className = "glass-col";
+    tag.className = `glass-col${read ? " is-read" : ""}`;
     tag.dataset.col = String(c);
-    tag.title = `What the AI is told about ${col.name}`;
-    tag.addEventListener("click", () => openProof("silhouette"));
+    tag.title = read ? `The AI reads ${col.name}` : `What the AI gets of ${col.name}`;
+    tag.addEventListener("click", () => openReadCard(idx, c));
     const name = document.createElement("span");
     name.className = "col-name";
     name.textContent = col.name;
     const kind = document.createElement("span");
     kind.className = "col-kind";
-    kind.textContent = glassKind(col);
+    kind.textContent = read ? "the AI reads it" : glassKind(col);
     tag.append(name, kind);
     head.appendChild(tag);
 
+    // A column the AI reads has no made-up values: the glass is wiped clear over it.
     const stack = document.createElement("div");
-    stack.className = "glass-col";
+    stack.className = `glass-col${read ? " is-read" : ""}`;
     stack.dataset.col = String(c);
-    for (const row of madeUp) {
+    for (const row of read ? [] : madeUp) {
       const cell = document.createElement("div");
       cell.className = "glass-cell";
       cell.textContent = String(row[col.name] ?? "");
@@ -1481,18 +1572,23 @@ function renderGlass() {
   });
   // Under the made-up rows, a line that says what they are.
   el["glass-rule"].classList.toggle("hidden", madeUp.length === 0);
-  el["glass-rule"].textContent =
-    `↑ ${madeUp.length === 1 ? "A made-up row" : `${madeUp.length} made-up rows`} for the AI. Your real rows stay behind the glass.`;
+  // In a span, so that it keeps a piece of smoke behind it over a column the AI reads.
+  const ruleText = document.createElement("span");
+  ruleText.textContent = `↑ ${madeUp.length === 1 ? "A made-up row" : `${madeUp.length} made-up rows`} for the AI. Your real rows stay behind the glass.`;
+  el["glass-rule"].replaceChildren(ruleText);
   el["sheet-frame"].style.setProperty("--made-up", String(madeUp.length));
   const names = columns.length === 1 ? "the column name" : `the ${columns.length} column names`;
+  const reads = columns.filter((col) => isRead(idx, col.name)).map((col) => col.name);
+  const readClause = reads.length > 0 ? ` It reads ${listNames(reads)}, as you chose, and never gets a real row.` : " It never gets a real row.";
   // A file that cannot be checked is not described to anyone.
   const held = prof.unprotected || prof.self_check_verdict !== "allow";
   el["glass-summary"].textContent = held
     ? "This is what the AI would get. Nothing is sent, because this file can't be checked."
     : madeUp.length > 0
-      ? `The AI gets ${names}, a rough description and ${madeUp.length} made-up ${madeUp.length === 1 ? "row" : "rows"}. It never gets a real row.`
-      : `The AI gets ${names} and a rough description. It never gets a real row.`;
+      ? `The AI gets ${names}, a rough description and ${madeUp.length} made-up ${madeUp.length === 1 ? "row" : "rows"}.${readClause}`
+      : `The AI gets ${names} and a rough description.${readClause}`;
   layoutGlass();
+  renderReadCard();
   // Another table has other columns, so the glass moves to a line between two of them.
   if (state.glassAtRest) {
     state.glassAt = glassRest();
@@ -1544,6 +1640,243 @@ function followSheetScroll() {
   el["glass-head"].style.transform = `translateX(${-scroll.scrollLeft}px)`;
   el["glass-body"].style.transform = `translate(${-scroll.scrollLeft}px, ${-scroll.scrollTop}px)`;
   el["sheet-frame"].style.setProperty("--scroll-y", `${scroll.scrollTop}px`);
+  wipeReadColumns();
+  placeReadCard();
+}
+
+/**
+ * Wipe the smoke off the glass over every column the AI reads, below the row of names, so the
+ * real values show through. The smoke is the glass's own layer, and this is its mask.
+ */
+function wipeReadColumns() {
+  const glass = el["glass"];
+  const table = el["vault-preview-wrap"].querySelector("table");
+  const idx = state.selectedVaultIndex;
+  const columns = state.profileResult?.profiles[idx]?.columns ?? [];
+  const strips = [];
+  if (table) {
+    const frame = el["sheet-frame"];
+    const gx = parseFloat(frame.style.getPropertyValue("--gx")) || 0;
+    const scrollLeft = el["vault-preview-wrap"].scrollLeft;
+    const gutter = table.tHead.querySelector(".rownum")?.offsetWidth ?? 0;
+    // The glass's writing starts 1px into the frame, as `.glass-inner` does.
+    const origin = 1 - gx - scrollLeft;
+    const floor = 1 - gx + gutter;
+    for (const th of table.tHead.querySelectorAll("th[data-col]")) {
+      const col = columns[Number(th.dataset.col)];
+      if (!col || !isRead(idx, col.name)) continue;
+      const from = Math.max(origin + th.offsetLeft, floor);
+      const to = Math.min(origin + th.offsetLeft + th.offsetWidth, glass.offsetWidth);
+      // Only where the column is under the glass.
+      if (to > Math.max(from, 0)) strips.push([Math.round(from), Math.round(to)]);
+    }
+  }
+  if (strips.length === 0) {
+    glass.style.removeProperty("--clear-mask");
+    glass.classList.remove("has-clear");
+    return;
+  }
+  const band = 9 + (table?.tHead.offsetHeight ?? 0);
+  const stops = ["#000 0px"];
+  for (const [from, to] of strips) stops.push(`#000 ${from}px`, `transparent ${from}px`, `transparent ${to}px`, `#000 ${to}px`);
+  stops.push("#000 100%");
+  glass.style.setProperty(
+    "--clear-mask",
+    `linear-gradient(#000 0 0) 0 0 / 100% ${band}px no-repeat, linear-gradient(90deg, ${stops.join(", ")})`,
+  );
+  glass.classList.add("has-clear");
+}
+
+/* ---------------- COLUMNS THE AI MAY READ ---------------- */
+
+/** The name the check knows a column by: `table.column`, as the AI gets both. */
+function readKey(idx, column) {
+  return `${state.profileResult?.profiles[idx]?.table_name ?? state.parsedTables[idx]?.name ?? ""}.${column}`;
+}
+
+function isRead(idx, column) {
+  return state.readColumns.has(readKey(idx, column));
+}
+
+/** The columns the AI reads, by the names the user knows, across every table. */
+function readColumnNames() {
+  const names = [];
+  (state.profileResult?.profiles ?? []).forEach((profile, idx) => {
+    profile.columns.forEach((col, c) => {
+      if (isRead(idx, col.name)) names.push(state.rawTables[idx]?.originalHeaders?.[c] ?? col.name);
+    });
+  });
+  return names;
+}
+
+/**
+ * The name the user knows a column by, from the name the check gives it: `column` for a single
+ * table, `table.column` when there are several. Table names hold dots themselves (`orders.csv`).
+ */
+function columnName(idx, checked) {
+  const profiles = state.profileResult?.profiles ?? [];
+  let t = profiles.length > 1 ? -1 : idx;
+  let column = checked;
+  if (t < 0) {
+    // The longest name that fits: `orders.csv.memo` is in `orders.csv`, not in `orders`.
+    profiles.forEach((p, i) => {
+      if (checked.startsWith(`${p.table_name}.`) && (t < 0 || p.table_name.length > profiles[t].table_name.length)) t = i;
+    });
+    if (t < 0) return checked;
+    column = checked.slice(profiles[t].table_name.length + 1);
+  }
+  const at = profiles[t]?.columns.findIndex((x) => x.name === column) ?? -1;
+  const own = at >= 0 ? state.rawTables[t]?.originalHeaders?.[at] ?? column : column;
+  if (t === idx) return own;
+  const file = state.rawTables[t]?.originalName ?? state.rawTables[t]?.name ?? profiles[t].table_name;
+  return `${own} (${file})`;
+}
+
+/** What the AI got of a read column in the last description: its listed values and what was left out. */
+function readResult(idx, column) {
+  const prof = state.profileResult;
+  const table = prof?.profiles[idx]?.table_name;
+  const envelopes = prof ? (Array.isArray(prof.envelope.tables) ? prof.envelope.tables : [prof.envelope]) : [];
+  return {
+    report: (prof?.read_columns ?? []).find((r) => r.table === table && r.column === column) ?? null,
+    shown: envelopes[idx]?.real_values?.find((v) => v.column === column) ?? null,
+  };
+}
+
+function setRead(idx, column, on) {
+  setReadKey(readKey(idx, column), on);
+}
+
+function setReadKey(key, on) {
+  if (on) {
+    state.readColumns.add(key);
+    // Choices made before a check has run with the first are judged together with it.
+    state.readTried ??= {
+      keys: new Set(),
+      wasUnprotected: Boolean(state.profileResult?.unprotected),
+      strict: el["opt-strict"].checked,
+    };
+    state.readTried.keys.add(key);
+    state.readRefused.delete(key);
+  } else {
+    state.readColumns.delete(key);
+    state.readTried?.keys.delete(key);
+  }
+  renderReadCard();
+  refreshProfileAndInspector();
+}
+
+const READ_REFUSED_NOTE =
+  "It stays behind the glass: without it, nothing else in this file is long enough for the check to recognize, so it couldn't stop a row pasted by mistake.";
+
+function openReadCard(idx, c) {
+  if (!state.profileResult?.profiles[idx]?.columns[c]) return;
+  const again = state.readCard && state.readCard.idx === idx && state.readCard.c === c;
+  if (again) {
+    closeReadCard();
+    return;
+  }
+  state.readCard = { idx, c, returnTo: document.activeElement };
+  renderReadCard();
+  el["read-card-toggle"].focus({ preventScroll: true });
+}
+
+function closeReadCard() {
+  if (!state.readCard) return;
+  const back = state.readCard.returnTo;
+  state.readCard = null;
+  el["read-card"].classList.add("hidden");
+  if (el["read-card"].contains(document.activeElement) && back instanceof HTMLElement && back.isConnected) {
+    back.focus({ preventScroll: true });
+  }
+}
+
+/** The card of a column: what the AI gets of it, and the choice to let it read the column. */
+function renderReadCard() {
+  const open = state.readCard;
+  const idx = state.selectedVaultIndex;
+  const col = open && open.idx === idx ? state.profileResult?.profiles[idx]?.columns[open.c] : null;
+  if (!open || !col) {
+    if (open) closeReadCard();
+    return;
+  }
+  const raw = state.rawTables[idx];
+  const ownName = raw?.originalHeaders?.[open.c] ?? col.name;
+  el["read-card-name"].textContent = ownName;
+  el["read-card-alias"].textContent = ownName !== col.name ? `The AI knows it as ${col.name}.` : "";
+  el["read-card-alias"].classList.toggle("hidden", ownName === col.name);
+
+  const read = isRead(idx, col.name);
+  const { report, shown } = readResult(idx, col.name);
+  // Chosen a moment ago, and the new description is not in yet.
+  const pending = read !== Boolean(report);
+  const values = el["read-card-values"];
+  values.textContent = "";
+  const notes = el["read-card-notes"];
+  notes.textContent = "";
+  const addValue = (text, extra = "") => {
+    const chip = document.createElement("span");
+    chip.className = `read-value${extra}`;
+    chip.textContent = text;
+    values.appendChild(chip);
+  };
+  const addNote = (text) => {
+    const p = document.createElement("p");
+    p.textContent = text;
+    notes.appendChild(p);
+  };
+
+  el["read-card"].classList.toggle("is-read", read);
+  if (pending) {
+    el["read-card-now"].textContent = read ? "Wiping the glass over this column…" : "Putting the glass back…";
+  } else if (read && report) {
+    const listed = shown?.values ?? [];
+    el["read-card-now"].textContent =
+      listed.length === 0
+        ? "The AI may read this column, but none of its values can go."
+        : report.distinct === listed.length
+          ? `The AI reads ${listed.length === 1 ? "its only value" : `all ${listed.length.toLocaleString()} of its values`}, and questions that name them go as you type them.`
+          : `The AI reads ${listed.length.toLocaleString()} of its ${report.distinct.toLocaleString()} values, and questions that name them go as you type them.`;
+    listed.slice(0, 8).forEach((v) => addValue(v));
+    if (listed.length > 8) addValue(`+${(listed.length - 8).toLocaleString()} more`, " read-more");
+    const own = [col.name, `${state.profileResult.profiles[idx].table_name}.${col.name}`];
+    const nameOf = (c) => (own.includes(c) ? null : columnName(idx, c));
+    for (const note of readNotes(report, shown, nameOf)) addNote(note);
+  } else if (state.readRefused.has(readKey(idx, col.name))) {
+    el["read-card-now"].textContent = columnNow(col);
+    addNote(READ_REFUSED_NOTE);
+  } else {
+    el["read-card-now"].textContent = columnNow(col);
+    const preview = commonValues(state.parsedTables[idx]?.rows ?? [], open.c, 3);
+    if (preview.length > 0) {
+      addNote("Let it read the column, and it gets its most common values, like these:");
+      preview.forEach((v) => addValue(v));
+      addNote("Questions that name them then go as you type them. Every other column stays protected.");
+    }
+  }
+  const refused = !read && state.readRefused.has(readKey(idx, col.name));
+  el["read-card-toggle"].textContent = read ? "Hide it from the AI again" : "Let the AI read it";
+  el["read-card-toggle"].classList.toggle("btn-primary", !read && !refused);
+  // Not `disabled`: the keyboard focus stays on it while the description is redone.
+  el["read-card-toggle"].setAttribute("aria-disabled", String(pending || refused));
+  el["read-card"].classList.remove("hidden");
+  placeReadCard();
+}
+
+/** Under the column's name, inside the sheet. */
+function placeReadCard() {
+  const open = state.readCard;
+  const card = el["read-card"];
+  if (!open || card.classList.contains("hidden")) return;
+  const frame = el["sheet-frame"];
+  const th = el["vault-preview-wrap"].querySelector(`thead th[data-col="${open.c}"]`);
+  if (!th) return;
+  const box = frame.getBoundingClientRect();
+  const at = th.getBoundingClientRect();
+  const width = card.offsetWidth;
+  const left = Math.min(Math.max(at.left - box.left, 8), Math.max(8, frame.clientWidth - width - 8));
+  card.style.left = `${Math.round(left)}px`;
+  card.style.top = `${Math.round(at.bottom - box.top + 6)}px`;
 }
 
 /** Move the glass. `glide` slides it there; a drag puts it there at once. */
@@ -1705,10 +2038,13 @@ function renderFrostedSilhouette(prof) {
       typeof v === "number" && Number.isFinite(v) ? v.toLocaleString() : "?";
 
     for (const col of tblEnv.columns) {
+      const readKeyHere = `${tblEnv.table_name}.${col.name}`;
+      const read = state.readColumns.has(readKeyHere);
+      // A column the AI reads is on the clear side of the glass, whatever kind it is.
       const isRedacted =
-        col.inferred_type === "identifier_redacted" || col.inferred_type === "free_text";
+        !read && (col.inferred_type === "identifier_redacted" || col.inferred_type === "free_text");
       const card = document.createElement("div");
-      card.className = `col-card${isRedacted ? " col-card-redacted" : ""}${col.header_warning ? " col-card-warn" : ""}`;
+      card.className = `col-card${isRedacted ? " col-card-redacted" : ""}${read ? " col-card-read" : ""}${col.header_warning ? " col-card-warn" : ""}`;
 
       const ch = document.createElement("div");
       ch.className = "col-card-head";
@@ -1717,7 +2053,7 @@ function renderFrostedSilhouette(prof) {
       cn.textContent = col.name;
       const ct = document.createElement("span");
       ct.className = "col-type";
-      ct.textContent = COLUMN_KINDS[col.inferred_type] ?? col.inferred_type;
+      ct.textContent = read ? "the AI reads it" : COLUMN_KINDS[col.inferred_type] ?? col.inferred_type;
       ch.appendChild(cn);
       ch.appendChild(ct);
       card.appendChild(ch);
@@ -1735,9 +2071,15 @@ function renderFrostedSilhouette(prof) {
 
       const det = document.createElement("div");
       det.className = "col-detail";
-      const releaseKey = `${tblEnv.table_name}.${col.name}`;
-      const released = state.releaseColumns.has(releaseKey);
-      if (col.inferred_type === "identifier_redacted" || col.inferred_type === "free_text") {
+      const listed = Array.isArray(tblEnv.real_values) ? tblEnv.real_values.find((v) => v.column === col.name) : null;
+      if (read) {
+        const n = listed?.values.length ?? 0;
+        det.textContent = !listed
+          ? "You let the AI read it."
+          : n === 0
+            ? "You let the AI read it, but none of its values can go."
+            : `You let the AI read it. It gets ${n === 1 ? "this value" : `these ${n.toLocaleString()} values`}:`;
+      } else if (col.inferred_type === "identifier_redacted" || col.inferred_type === "free_text") {
         det.textContent = "Nothing in this column is sent.";
       } else if (col.coarse_min !== undefined || col.coarse_max !== undefined) {
         det.textContent = `Only a rough range: ${fmtBound(col.coarse_min)} to ${fmtBound(col.coarse_max)}.`;
@@ -1774,18 +2116,32 @@ function renderFrostedSilhouette(prof) {
         card.appendChild(pills);
       }
 
-      if (col.private_labels || released) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn btn-sm";
-        btn.textContent = released ? "Hide the real labels again" : "Show the AI the real labels";
-        btn.addEventListener("click", () => {
-          if (released) state.releaseColumns.delete(releaseKey);
-          else state.releaseColumns.add(releaseKey);
-          refreshProfileAndInspector();
-        });
-        card.appendChild(btn);
+      if (listed && listed.values.length > 0) {
+        const values = document.createElement("div");
+        values.className = "cat-pills";
+        for (const value of listed.values) {
+          const v = document.createElement("span");
+          v.className = "cat-pill";
+          v.textContent = value;
+          values.appendChild(v);
+        }
+        card.appendChild(values);
       }
+
+      const refused = !read && state.readRefused.has(readKeyHere);
+      if (refused) {
+        const why = document.createElement("p");
+        why.className = "col-detail";
+        why.textContent = READ_REFUSED_NOTE;
+        card.appendChild(why);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = read ? "Hide it from the AI again" : "Let the AI read it";
+      btn.disabled = refused;
+      btn.addEventListener("click", () => setReadKey(readKeyHere, !read));
+      card.appendChild(btn);
 
       grid.appendChild(card);
     }
@@ -2621,7 +2977,7 @@ function replaceTablesFrom(fileName, tables) {
   const at = state.rawTables.findIndex(isFromFile);
   for (const old of state.rawTables.filter(isFromFile)) {
     const again = tables.find((t) => t.name === (old.originalName ?? old.name));
-    if (!again || again.content !== old.content) forgetReleases(old.name);
+    if (!again || again.content !== old.content) forgetReads(old.name);
   }
   const kept = state.rawTables.filter((t) => !isFromFile(t));
   kept.splice(at >= 0 ? Math.min(at, kept.length) : kept.length, 0, ...tables);
@@ -2636,7 +2992,9 @@ function forgetExample() {
   state.exampleLoaded = false;
   state.rawTables = [];
   state.contextCells = [];
-  state.releaseColumns.clear();
+  state.readColumns.clear();
+  state.readRefused.clear();
+  state.readTried = null;
   state.selectedVaultIndex = 0;
 }
 
@@ -2655,7 +3013,9 @@ async function loadExample() {
   state.exampleLoaded = true;
   state.rawTables = SYNTHETIC_DEMO_TABLES.map((t) => ({ ...t }));
   state.contextCells = [];
-  state.releaseColumns.clear();
+  state.readColumns.clear();
+  state.readRefused.clear();
+  state.readTried = null;
   state.selectedVaultIndex = 0;
   state.repairTurnsUsed = 0;
   el["llm-status"].textContent = "";
@@ -2727,6 +3087,9 @@ async function addFiles(fileList) {
       if (!state.contextCells.includes(cell)) state.contextCells.push(cell);
     }
   }
+  // Show what was just added.
+  const shown = state.rawTables.indexOf(read[0].tables[0]);
+  if (shown >= 0) state.selectedVaultIndex = shown;
   state.repairTurnsUsed = 0;
   resetBenchOutputs({ clearSql: true });
   await refreshProfileAndInspector();
@@ -2852,6 +3215,28 @@ function bindEvents() {
 
   el["ledger-open-btn"].addEventListener("click", () => toggleLedgerDrawer(true));
   el["proof-open-btn"].addEventListener("click", () => openProof());
+
+  // The card of a column on the sheet.
+  el["read-card-toggle"].addEventListener("click", () => {
+    const open = state.readCard;
+    const col = open ? state.profileResult?.profiles[open.idx]?.columns[open.c] : null;
+    if (!col || el["read-card-toggle"].getAttribute("aria-disabled") === "true") return;
+    setRead(open.idx, col.name, !isRead(open.idx, col.name));
+  });
+  el["read-card-close"].addEventListener("click", () => closeReadCard());
+  el["read-card-more"].addEventListener("click", () => {
+    closeReadCard();
+    openProof("silhouette");
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!state.readCard || !(e.target instanceof Element)) return;
+    // A column's name opens and closes its own card.
+    if (el["read-card"].contains(e.target) || e.target.closest("thead th[data-col], .glass-head .glass-col")) return;
+    closeReadCard();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.readCard && !state.openDrawer) closeReadCard();
+  });
   for (const [name, { backdrop, close }] of Object.entries(DRAWERS)) {
     el[close].addEventListener("click", () => toggleDrawer(name, false));
     el[backdrop].addEventListener("click", () => toggleDrawer(name, false));
@@ -2945,6 +3330,7 @@ function bindEvents() {
     el[id].addEventListener("change", () => {
       // Turned off by hand, the stricter check stays off for these files.
       if (id === "opt-strict") state.keepStrictOff = !el["opt-strict"].checked;
+      state.readRefused.clear();
       getProfileOptions({ syncInputs: true });
       refreshProfileAndInspector();
     });

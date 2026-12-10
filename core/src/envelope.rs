@@ -5,6 +5,7 @@ use crate::airlock::{AirlockGate, EgressVerdict};
 use crate::profile::{
     ENVELOPE_SCHEMA, FrostedEnvelope, TableProfile, WORKSPACE_ENVELOPE_SCHEMA, WorkspaceEnvelope,
 };
+use crate::shown::ShownColumn;
 use crate::synth::{SyntheticTable, generate_synthetic_table, use_safe_samples};
 
 const RANDOM_ATTEMPTS: u64 = 16;
@@ -17,6 +18,55 @@ pub struct CheckedEnvelope {
     pub workspace: Option<WorkspaceEnvelope>,
     pub pretty_json: String,
     pub verdict: EgressVerdict,
+    /// The values the user lets the AI read were left out, because the envelope was stopped with them
+    /// and not without them: together they can spell a protected value that none of them holds.
+    pub real_values_left_out: bool,
+}
+
+/// One description of the tables, with the same sample rows, and its verdict.
+struct Described {
+    tables: Vec<FrostedEnvelope>,
+    workspace: Option<WorkspaceEnvelope>,
+    pretty_json: String,
+    verdict: EgressVerdict,
+}
+
+fn describe(
+    profiles: &[TableProfile],
+    samples: &[SyntheticTable],
+    shown: Option<&[Vec<ShownColumn>]>,
+    gate: &AirlockGate,
+) -> Result<Described, serde_json::Error> {
+    let mut tables: Vec<FrostedEnvelope> = profiles
+        .iter()
+        .zip(samples)
+        .map(|(p, s)| FrostedEnvelope::from_profile(p, s))
+        .collect();
+    let mut workspace = (tables.len() > 1).then(|| {
+        let pairs: Vec<_> = profiles.iter().zip(samples).collect();
+        WorkspaceEnvelope::from_profiles(&pairs)
+    });
+    if let Some(shown) = shown {
+        let described = workspace.as_mut().map_or(&mut tables, |ws| &mut ws.tables);
+        for (table, values) in described.iter_mut().zip(shown) {
+            table.real_values.clone_from(values);
+        }
+        if let Some(ws) = &workspace {
+            tables.clone_from(&ws.tables);
+        }
+    }
+    let pretty_json = match (&workspace, tables.first()) {
+        (Some(ws), _) => ws.to_json_pretty()?,
+        (None, Some(table)) => table.to_json_pretty()?,
+        (None, None) => String::new(),
+    };
+    let verdict = gate.inspect_outbound(&pretty_json);
+    Ok(Described {
+        tables,
+        workspace,
+        pretty_json,
+        verdict,
+    })
 }
 
 impl CheckedEnvelope {
@@ -29,7 +79,23 @@ impl CheckedEnvelope {
         rows: usize,
         seed: u64,
     ) -> Result<Self, serde_json::Error> {
+        Self::build_with_shown(profiles, &[], gate, rows, seed)
+    }
+
+    /// Like `build`, with `shown[i]` listing the values the user lets the AI read in `profiles[i]`
+    /// (`show_read_columns`). Each passes the gate on its own, but together they can spell a protected
+    /// value (`0x4272`, `0x616e`, … read as one `0x` stream): when the envelope is stopped with them and
+    /// not without them, it goes without them and keeps its sample rows (`real_values_left_out`).
+    pub fn build_with_shown(
+        profiles: &[TableProfile],
+        shown: &[Vec<ShownColumn>],
+        gate: &AirlockGate,
+        rows: usize,
+        seed: u64,
+    ) -> Result<Self, serde_json::Error> {
         let mut attempt = 0u64;
+        let mut with_shown = shown.iter().any(|s| !s.is_empty());
+        let mut real_values_left_out = false;
         loop {
             let base = seed.wrapping_add(attempt.wrapping_mul(104_729));
             let sample_rows = if attempt > RANDOM_ATTEMPTS { 0 } else { rows };
@@ -45,28 +111,24 @@ impl CheckedEnvelope {
                     table
                 })
                 .collect();
-            let tables: Vec<FrostedEnvelope> = profiles
-                .iter()
-                .zip(&samples)
-                .map(|(p, s)| FrostedEnvelope::from_profile(p, s))
-                .collect();
-            let workspace = (tables.len() > 1).then(|| {
-                let pairs: Vec<_> = profiles.iter().zip(&samples).collect();
-                WorkspaceEnvelope::from_profiles(&pairs)
-            });
-            let pretty_json = match (&workspace, tables.first()) {
-                (Some(ws), _) => ws.to_json_pretty()?,
-                (None, Some(table)) => table.to_json_pretty()?,
-                (None, None) => String::new(),
-            };
-            let verdict = gate.inspect_outbound(&pretty_json);
+            let mut described = describe(profiles, &samples, with_shown.then_some(shown), gate)?;
+            if described.verdict != EgressVerdict::Allow && with_shown {
+                // The same rows without the listed values: if that goes, the values were stopped.
+                let plain = describe(profiles, &samples, None, gate)?;
+                if plain.verdict == EgressVerdict::Allow || sample_rows == 0 {
+                    with_shown = false;
+                    real_values_left_out = true;
+                    described = plain;
+                }
+            }
             attempt += 1;
-            if verdict == EgressVerdict::Allow || sample_rows == 0 {
+            if described.verdict == EgressVerdict::Allow || sample_rows == 0 {
                 return Ok(Self {
-                    tables,
-                    workspace,
-                    pretty_json,
-                    verdict,
+                    tables: described.tables,
+                    workspace: described.workspace,
+                    pretty_json: described.pretty_json,
+                    verdict: described.verdict,
+                    real_values_left_out,
                 });
             }
         }

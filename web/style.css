@@ -608,6 +608,142 @@ a {
   background: color-mix(in srgb, var(--edge-wash) 55%, transparent);
 }
 
+/* Every column name opens the card of its column. */
+.sheet thead th[data-col] {
+  cursor: pointer;
+}
+
+.sheet thead th[data-col]:hover {
+  background: var(--edge-wash);
+}
+
+.sheet thead th.is-read {
+  box-shadow: inset 0 -2px 0 var(--edge);
+}
+
+.sheet thead th.is-read .col-kind {
+  color: var(--edge-ink);
+  font-weight: 600;
+}
+
+/* ---------------- the card of a column ---------------- */
+
+.read-card {
+  position: absolute;
+  z-index: 6;
+  width: min(340px, calc(100% - 16px));
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px 16px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-top: 3px solid rgb(var(--smoke));
+  border-radius: var(--r-cut);
+  box-shadow: var(--shadow);
+}
+
+.read-card.is-read {
+  border-top-color: var(--edge);
+}
+
+.read-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.read-card-name {
+  font: 600 17px/1.25 var(--font-display);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.read-card-close {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin: -6px -8px 0 0;
+  border: 0;
+  border-radius: var(--r-soft);
+  background: none;
+  color: var(--ink-3);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.read-card-close:hover,
+.read-card-close:focus-visible {
+  background: var(--paper-2);
+  color: var(--ink);
+}
+
+.read-card-alias,
+.read-card-notes p {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.read-card-notes {
+  display: grid;
+  gap: 6px;
+}
+
+.read-card-now {
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.read-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.read-values:empty {
+  display: none;
+}
+
+.read-value {
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-cut);
+  background: var(--paper-2);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.read-card.is-read .read-value {
+  border-color: color-mix(in srgb, var(--edge) 45%, var(--line));
+  background: var(--edge-wash);
+}
+
+.read-value.read-more {
+  border-style: dashed;
+  background: none;
+  color: var(--ink-3);
+}
+
+.read-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.read-card-actions .btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 /* ---------------- the glass ---------------- */
 
 .glass {
@@ -622,6 +758,16 @@ a {
   color: var(--etch);
   /* The sheet under the glass still scrolls. Only what is written on the glass takes a click. */
   pointer-events: none;
+  box-shadow:
+    -16px 0 36px -16px rgb(0 0 0 / 0.5),
+    0 16px 36px rgb(0 0 0 / 0.22);
+}
+
+/* The smoke is a layer of its own, so that it can be wiped off a column the AI reads (`--clear-mask`). */
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
   background:
     linear-gradient(
       102deg,
@@ -635,15 +781,15 @@ a {
   -webkit-backdrop-filter: blur(5px) saturate(0.3);
   backdrop-filter: blur(5px) saturate(0.3);
   box-shadow:
-    -16px 0 36px -16px rgb(0 0 0 / 0.5),
-    0 16px 36px rgb(0 0 0 / 0.22),
     inset 0 1px 0 rgb(255 255 255 / 0.18),
     inset 0 0 0 1px rgb(255 255 255 / 0.06);
+  -webkit-mask: var(--clear-mask, none);
+  mask: var(--clear-mask, none);
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   /* Without blur the glass must be dark enough to hide what is under it. */
-  .glass {
+  .glass::before {
     background: rgb(var(--smoke) / 0.97);
   }
 }
@@ -722,6 +868,24 @@ a {
 .glass-head .glass-col:focus-visible {
   background: rgb(255 255 255 / 0.09);
   outline: none;
+}
+
+/* A column the AI reads: its name stays on the glass, and the glass below it is wiped clear. */
+.glass-head .glass-col.is-read {
+  border-bottom: 2px solid var(--edge);
+}
+
+.glass-head .glass-col.is-read .col-kind {
+  color: var(--edge-2);
+  font-weight: 600;
+}
+
+.glass-body .glass-col.is-read {
+  height: calc(var(--scroll-y) + 100vh);
+  padding: 0;
+  box-shadow:
+    inset 1px 0 0 rgb(53 196 170 / 0.75),
+    inset -1px 0 0 rgb(53 196 170 / 0.75);
 }
 
 /* A narrow column cuts its words short instead of writing over its neighbour. */
@@ -807,6 +971,26 @@ a {
 
 .glass-plaque {
   z-index: 1;
+}
+
+/* Where the glass is wiped clear over a column, the words on it keep a piece of smoke behind them. */
+.glass.has-clear::after {
+  -webkit-mask: var(--clear-mask, none);
+  mask: var(--clear-mask, none);
+}
+
+.glass.has-clear .glass-plaque {
+  padding: 14px 16px 16px;
+  border-radius: var(--r-cut);
+  background: rgb(var(--smoke) / 0.9);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+}
+
+.glass-rule span {
+  padding: 1px 6px;
+  margin-left: -6px;
+  border-radius: var(--r-cut);
+  background: rgb(var(--smoke) / 0.9);
 }
 
 .glass-kicker {
@@ -1820,6 +2004,22 @@ a {
   color: var(--etch-2);
 }
 
+/* A column the AI reads: the glass is wiped clear over it, as on the sheet. */
+.col-card-read {
+  border-color: color-mix(in srgb, var(--edge) 45%, var(--line-2));
+  box-shadow: inset 0 3px 0 var(--edge);
+}
+
+.col-card-read .col-type {
+  color: var(--edge-ink);
+  font-weight: 600;
+}
+
+.col-card-read .cat-pill {
+  border-color: color-mix(in srgb, var(--edge) 45%, var(--line));
+  background: var(--edge-wash);
+}
+
 .col-card-head {
   display: flex;
   align-items: baseline;
@@ -1858,6 +2058,7 @@ a {
   border-radius: 3px;
   border: 1px solid var(--line);
   background: var(--paper);
+  color: var(--ink);
   font-size: 12px;
 }
 

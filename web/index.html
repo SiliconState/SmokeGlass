@@ -82,6 +82,21 @@
           <span class="glass-grip" aria-hidden="true"></span>
         </div>
 
+        <div id="read-card" class="read-card hidden" role="dialog" aria-labelledby="read-card-name">
+          <div class="read-card-head">
+            <p id="read-card-name" class="read-card-name"></p>
+            <button id="read-card-close" type="button" class="read-card-close" aria-label="Close">×</button>
+          </div>
+          <p id="read-card-alias" class="read-card-alias hidden"></p>
+          <p id="read-card-now" class="read-card-now" aria-live="polite"></p>
+          <div id="read-card-values" class="read-values"></div>
+          <div id="read-card-notes" class="read-card-notes"></div>
+          <div class="read-card-actions">
+            <button id="read-card-toggle" type="button" class="btn btn-sm btn-primary">Let the AI read it</button>
+            <button id="read-card-more" type="button" class="link-btn">What the AI is told</button>
+          </div>
+        </div>
+
         <div id="dropzone" class="stage-empty hidden">
           <p class="empty-title">Drop a spreadsheet here</p>
           <p class="empty-note">Excel or CSV. It is read in this tab and is not uploaded anywhere.</p>

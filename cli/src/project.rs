@@ -127,6 +127,7 @@ impl Project {
             },
             labels: LabelPolicy {
                 release_columns: self.config.release_labels.clone(),
+                ..LabelPolicy::default()
             },
         }
     }

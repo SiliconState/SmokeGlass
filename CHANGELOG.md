@@ -68,6 +68,8 @@ This release lets you ask about a private value without sending it, adds a Claud
 - **`smokeglass mask` and `smokeglass unmask`** do the same for any text.
 - **Claude Code plugin** with a hook (`smokeglass hook`) that keeps records out of the conversation and an MCP server (`smokeglass mcp`) that lets Claude query private files without seeing rows. `smokeglass init` sets up a folder. See [the guide](docs/CLAUDE_CODE.md).
 - **`check-egress -` and `--match record`**, for pre-commit hooks and scripts.
+- **Let the AI read a column.** Click a column name on the sheet or on the glass. Its card says what the AI gets of it and shows its most common values, and "Let the AI read it" wipes the glass clear over that column. The AI then gets a list of up to 40 of its real values, never rows, and questions that name them go as typed. Every other value stays protected; a value that holds a protected one, or reads like an instruction to the AI, stays out, and the card says how many. The choice is forgotten when the file is removed or changes, and refused, with the reason on the card, when nothing else in the file could then be recognized. This replaces "Show the AI the real labels" in the side panel (`docs/SPEC.md` §2.7, `SG-017`).
+- **Cloudflare hosting.** `wrangler.jsonc` publishes the browser app with `npx wrangler deploy`. `web/_headers` adds the response headers a `<meta>` policy cannot set (no framing, no network in the workers), and `web/.assetsignore` keeps tests and build files off the site.
 - **Format hints.** Columns such as `$4,820.50`, `(250.00)`, `1.234,56 €` and `02/01/1980` are recognized as numbers and dates, and the model is told how they are written.
 - **`--release-labels` and `--show-labels`**, and a button per column in the browser.
 - **A browser app built around the glass.** Your spreadsheet fills the left of the page, and a pane of smoked glass lies over part of it. On your side are the real rows. On the glass is what the AI gets in their place: column names, a few words about each column, and the made-up rows. Drag the edge to compare. On the right is a conversation: your question, what the AI read, and the answer worked out on your computer, with earlier questions above. It replaces the workbench with its panels and dials, which are now in a side panel that the glass opens.
@@ -116,7 +118,8 @@ This release lets you ask about a private value without sending it, adds a Claud
 
 - **Browser SQL now follows SQLite** where it used to differ: dividing two integers gives an integer, and comparisons return `1` or `0`.
 - **Default models** are `gpt-6-luna`, `claude-opus-5-5` and `gemini-3.8-flash`. A request waits up to 300 seconds. `temperature` is no longer sent to models that reject it, and an answer that was refused or cut off is reported as such.
-- The envelope has two new optional fields, `format_hint` and `private_labels`.
+- The envelope has three new optional fields: `format_hint`, `private_labels` and `real_values`.
+- **A file you add comes into view** in the browser, instead of the one that was open before.
 - `smokeglass check-egress` exits `1` with `AIRLOCK NOT PROTECTED` when most rows have no value long enough to recognize.
 - `smokeglass export-spindle` without `--private` now marks bundled outputs as possibly containing private cells instead of claiming they are clean.
 - Leak reports can use the new `hex_spaced` encoding label.

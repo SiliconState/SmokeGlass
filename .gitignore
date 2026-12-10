@@ -21,3 +21,6 @@ egress.ndjson
 # Python bytecode written when the sandbox launcher is run during tests.
 __pycache__/
 *.pyc
+
+# Local state written by wrangler dev.
+.wrangler/

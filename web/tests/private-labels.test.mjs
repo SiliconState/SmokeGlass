@@ -119,6 +119,32 @@ for (const retainWorkerGate of [true, false]) {
     // Asking with other settings rebuilds the gate instead of reusing the more permissive one.
     assert.equal(session.inspect("Henderson Estate", hidden).verdict, "block");
   });
+
+  test(`A column the AI may read is listed, and only that column goes as typed (retained gate: ${retainWorkerGate})`, () => {
+    const session = new AirlockSession(new SmokeglassWasm(wasmModule), { retainWorkerGate });
+    session.setTables([INVOICES]);
+    const read = { readColumns: ["invoices.csv.contact"] };
+    const prof = session.profile(read);
+    assert.equal(prof.self_check_verdict, "allow");
+    const shown = prof.envelope.real_values.find((s) => s.column === "contact");
+    assert.equal(shown.values.length, 15);
+    assert.ok(shown.values.includes("Jane Doerr A."));
+    assert.equal(prof.read_columns[0].shown, 15);
+
+    const question = "What does Jane Doerr A. owe?";
+    assert.equal(session.inspect(question, read).verdict, "allow");
+    assert.deepEqual(session.mask([question], read).texts, [question]);
+    assert.equal(session.inspect("Henderson Estate", read).verdict, "block");
+    // Without the choice the same question is stopped again.
+    assert.equal(session.inspect(question, {}).verdict, "block");
+
+    // The stricter check leaves the choice as it is.
+    const strict = { ...read, strict: true };
+    assert.equal(session.profile(strict).self_check_verdict, "allow");
+    assert.equal(session.inspect(question, strict).verdict, "allow");
+    assert.deepEqual(session.mask([question], strict).texts, [question]);
+    assert.equal(session.inspect("Henderson Estate", strict).verdict, "block");
+  });
 }
 
 test("Stand-ins keep their meaning across questions, settings, and a replaced session, and end with the vault", async () => {
